@@ -11,7 +11,7 @@ ZeeTweak is modified firmware and companion `zeetweak.py` tool for the [Zeeweii 
   * **Arbitrary waveforms**: Add new waveforms to the signal generator.
   * **UI**: New fonts, images, home screen with multiple background options, fixes for UI quirks.
   * **Targeted firmware flashing**: preserves the scope bootloader and only flashes the application for safe recovery.
-  * **Buildable and extendable source**: enables adding custom code or replacing existing code.
+  * **Buildable and extendable source**: enables adding custom code or replacing existing code, see [source/README.md](source/).
 
 ![Zeeweii_DSO3D12_mod_v3.1](https://github.com/user-attachments/assets/88fa9dd7-0761-489b-bc0e-031cb9fce3c7)
 
@@ -44,10 +44,15 @@ FPGA-captured waveforms contain all original signal data and are processed to re
 ## Notes
 - This supports the `-III` generation DSO3D12 scopes and is based on version 3.0.7-III firmware.
 - Fully reversible by flashing the stock 3.0.7-III firmware.
+- The scope USB/serial port has a quirk that causes the scope to power off if the port is initialized more than once - `zeetweak.py` waits for the scope to be turned back on.
+  - On Windows with the [CH340 driver](https://www.wch-ic.com/downloads/CH341SER_ZIP.html), you can also set: Device Manager > COM port properties > Port Settings > Advanced > Set "Disable ModemHandShake"
 - Feel free to post an [Issue](https://github.com/taligentx/ZeeTweak/issues) or (especially) a [Pull Request](https://github.com/taligentx/ZeeTweak/pulls). Discussion and contributions are welcome!
   - Also see the [EEVBlog forum thread](https://www.eevblog.com/forum/testgear/another-dsodmm-zeeweii-dso3d12-claimed-120mhz250msps/) for extensive discussion.
 
 ## Release Notes
+- 5.01
+  - `zeetweak.py`:
+    - Fixed: Windows serial port handling
 - 5.0
   - `zeetweak.py`:
     - New: Live waveform capture from FPGA
@@ -65,7 +70,7 @@ FPGA-captured waveforms contain all original signal data and are processed to re
     - New: Persistent flash data backup
     - Fixed: CH2 50% auto-set level changing in stopped mode
   - Reverse engineering:
-    - New: buildable and extendable source - see [source/README.md](source/README.md)
+    - New: buildable and extendable source - see [source/README.md](source/)
     - Updated: Ghidra project 0.5
 - 4.1
   - `zeetweak.py`:

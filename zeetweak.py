@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 '''
-ZeeTweak 5.0 - Transfer and process data for Zeeweii oscilloscopes.
+ZeeTweak 5.01 - Transfer and process data for Zeeweii oscilloscopes.
 
 https://github.com/taligentx/ZeeTweak
 
@@ -1503,6 +1503,7 @@ PUSH_STATE_MAX = 2056
 PUSH_BUF_LIMIT = 1 << 20
 EXIT_OK = 0
 EXIT_FAIL = 1
+WINDOWS = os.name == "nt"
 
 
 def baud_label(rate):
@@ -1691,7 +1692,8 @@ class ScopeLink:
         frame_send(self.ser, ftype, seq, payload)
 
     def switch_rate(self, rate):
-        self.ser.baudrate = rate
+        if not WINDOWS or rate != self.baud:
+            self.ser.baudrate = rate
         self.parser.reset()
         self.ser.reset_input_buffer()
         self.baud = rate
@@ -2582,7 +2584,12 @@ def _open_scope_once(port, baud, timeout, toggle_lines):
         ser.dsrdtr = True
         ser.dtr = False
         ser.rts = False
-    else:
+    elif WINDOWS:
+        ser.dsrdtr = False
+        ser.rtscts = False
+        ser.dtr = False
+        ser.rts = False
+    if not toggle_lines:
         ser._zt_orig_update_dtr = getattr(ser, "_update_dtr_state", None)
         ser._zt_orig_update_rts = getattr(ser, "_update_rts_state", None)
         for name in ("_update_dtr_state", "_update_rts_state"):
