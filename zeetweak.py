@@ -1679,7 +1679,11 @@ def wait_frame(ser, parser, timeout, allow_corrupt=False):
                 parser.reset()
             if now - start >= timeout:
                 raise FrameTimeout("no frame within %.2f s" % timeout)
-            time.sleep(0.002)
+            wait_rx = getattr(ser, "wait_rx", None)
+            if wait_rx is not None:
+                wait_rx(min(0.02, max(0.001, timeout - (now - start))))
+            else:
+                time.sleep(0.002)
 
 
 def wire_timeout(baud, nbytes=40):
@@ -3352,6 +3356,15 @@ class WinUsbCh340Serial:
             if self._rx_error is not None and not self._rx_buf:
                 raise self._rx_error
             return len(self._rx_buf)
+
+    def wait_rx(self, timeout):
+        if timeout <= 0:
+            return self.in_waiting > 0
+        with self._rx_cond:
+            if self._rx_buf or self._rx_error is not None or self._closed:
+                return True
+            self._rx_cond.wait(timeout)
+            return bool(self._rx_buf)
 
     def read(self, size=1):
         if size <= 0:
