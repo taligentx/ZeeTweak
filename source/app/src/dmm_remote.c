@@ -8,7 +8,7 @@
 #define DMM_RX_LEN 10u
 #define DMM_DATA_LEN 8u
 #define DMM_NIBBLES (2u * DMM_DATA_LEN)
-#define FS9922_LEN 14u
+#define FS9922_LEN DMM_FS9922_LEN
 #define F_SIGN 0u                    /* '+' or '-' */
 #define F_DIGIT 1u                   /* four ASCII digits, left to right */
 #define F_SPACE 5u                   /* ' ' */
@@ -21,8 +21,11 @@
 #define F_CR 12u
 #define F_LF 13u
 #define FS9922_BAUD 2400u
+#define SETTINGS_DMM_FULL_OFF 0x12Cu
+#define SETTINGS_DMM_FULL (((const volatile uint8_t *)global_settings)[SETTINGS_DMM_FULL_OFF])
 #define SETTINGS_DMM_MODE_OFF 0x12Eu
 #define SETTINGS_DMM_MODE (((const volatile uint8_t *)global_settings)[SETTINGS_DMM_MODE_OFF])
+#define DMM_SNAPSHOT_RETRIES 4u
 #define N_MARK 0u                    /* (RS232 3, see Z3) Auto 2, DC 1, AC 0 */
 #define N_UNIT1 9u                   /* Diode 3, k 2, n 1, u 0 */
 #define N_UNIT2 10u                  /* Beep 3, M 2, % 1, m 0 */
@@ -231,9 +234,55 @@ void dmm_remote_baud_poll(void)
     }
 }
 
+static void build_packet_from_frame(const uint8_t *frame, uint8_t *packet) {
+    uint8_t nibble[DMM_NIBBLES];
+    uint32_t i;
+
+    for (i = 0u; i < DMM_DATA_LEN; i++) {
+        nibble[i * 2u] = frame[2u + i] & 0x0Fu;
+        nibble[i * 2u + 1u] = frame[2u + i] >> 4;
+    }
+    build_packet(nibble, packet);
+}
+
+uint8_t dmm_remote_snapshot(uint8_t *out_packet, uint8_t *out_mode) {
+    uint8_t frame[DMM_RX_LEN];
+    uint8_t flags = 0u;
+    uint32_t i;
+    int ok = 0;
+
+    if (SETTINGS_DMM_MODE != 0u) {
+        flags |= DMM_FLAG_ENABLED;
+    }
+    if (SETTINGS_DMM_FULL != 0u) {
+        flags |= DMM_FLAG_FULLSCREEN;
+    }
+    if (out_mode != 0) {
+        *out_mode = dmm_mode_index;
+    }
+
+    for (i = 0u; i < DMM_SNAPSHOT_RETRIES; i++) {
+        if (read_stable_frame(frame)) {
+            ok = 1;
+            break;
+        }
+    }
+
+    if (ok) {
+        zw_dmm_parse_rx_packet(frame);
+        build_packet_from_frame(frame, out_packet);
+        flags |= DMM_FLAG_VALID;
+    } else {
+        for (i = 0u; i < FS9922_LEN; i++) {
+            out_packet[i] = 0u;
+        }
+    }
+
+    return flags;
+}
+
 uint32_t dmm_remote_flush(uint32_t *timer) {
     uint8_t frame[DMM_RX_LEN];
-    uint8_t nibble[DMM_NIBBLES];
     uint8_t packet[FS9922_LEN];
     uint32_t i;
 
@@ -244,11 +293,7 @@ uint32_t dmm_remote_flush(uint32_t *timer) {
         return 0u;
     }
 
-    for (i = 0u; i < DMM_DATA_LEN; i++) {
-        nibble[i * 2u] = frame[2u + i] & 0x0Fu;
-        nibble[i * 2u + 1u] = frame[2u + i] >> 4;
-    }
-    build_packet(nibble, packet);
+    build_packet_from_frame(frame, packet);
 
     relay_use_fs9922_baud();
     for (i = 0u; i < FS9922_LEN; i++) {

@@ -1,4 +1,5 @@
 #include "protocol.h"
+#include "dmm_remote.h"
 #include "frame.h"
 #include "flash_backup.h"
 #include "fpga_dump.h"
@@ -9,7 +10,10 @@
 #define CONTAINER_ZWSHOT 1u
 #define CONTAINER_ZWDUMP 2u
 #define CONTAINER_ZWFLSH 3u
-#define PROTOCOL_CAPS 0x8Fu /* bits 0-3 and 7: base protocol + flash reads */
+#define PROTOCOL_CAP_BASE  0x0Fu /* bits 0-3: base protocol */
+#define PROTOCOL_CAP_DMM   0x20u /* bit 5: framed DMM reading */
+#define PROTOCOL_CAP_FLASH 0x80u /* bit 7: persistent flash reads */
+#define PROTOCOL_CAPS      (PROTOCOL_CAP_BASE | PROTOCOL_CAP_DMM | PROTOCOL_CAP_FLASH)
 #define PROTOCOL_ACK_MIN_MS    500u
 #define PROTOCOL_ACK_MARGIN_MS 100u
 #define PROTOCOL_RETRIES       3u
@@ -116,6 +120,15 @@ static void send_info(uint16_t seq) {
 
 static void send_baud_status(uint16_t seq, uint8_t status) {
     frame_send(FRAME_BAUD_STATUS, seq, &status, 1u);
+}
+
+static void send_dmm_data(uint16_t seq) {
+    uint8_t payload[2u + DMM_FS9922_LEN];
+    uint8_t mode = 0u;
+
+    payload[0] = dmm_remote_snapshot(payload + 2u, &mode);
+    payload[1] = mode;
+    frame_send(FRAME_DMM_DATA, seq, payload, (uint16_t)sizeof(payload));
 }
 
 static void send_begin(uint8_t type, uint16_t xid, uint8_t container, uint32_t total) {
@@ -412,6 +425,13 @@ static void handle_request(const frame_view *f) {
         } else {
             run_transfer(&dump_ops, f->seq, FRAME_DUMP);
         }
+        break;
+
+    case FRAME_DMM_READ:
+        if (f->len != 0u)
+            send_error(FRAME_BAD_PARAM, f->type, f->seq, f->seq);
+        else
+            send_dmm_data(f->seq);
         break;
 
     case FRAME_PERSIST:

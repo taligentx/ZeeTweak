@@ -18,6 +18,7 @@ enum {
     FRAME_SET_BAUD    = 0x02,
     FRAME_SCREENSHOT  = 0x10,
     FRAME_DUMP        = 0x11,
+    FRAME_DMM_READ    = 0x13,
     FRAME_PERSIST     = 0x17,
     FRAME_DATA_ACK    = 0x40,
     FRAME_ABORT       = 0x41,
@@ -26,6 +27,7 @@ enum {
     FRAME_BAUD_STATUS = 0x82,
     FRAME_SHOT_BEGIN  = 0x90,
     FRAME_DUMP_BEGIN  = 0x91,
+    FRAME_DMM_DATA    = 0x93,
     FRAME_PERSIST_BEGIN = 0x97,
     FRAME_DATA        = 0xC0,
     FRAME_ERROR       = 0xFF

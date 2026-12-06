@@ -1442,12 +1442,14 @@ FRAME_HELLO = 0x01
 FRAME_SET_BAUD = 0x02
 FRAME_LCD_SCREENSHOT = 0x10
 FRAME_FPGA_CAPTURE = 0x11
+FRAME_DMM_READ = 0x13
 FRAME_DATA_ACK = 0x40
 FRAME_ABORT = 0x41
 FRAME_INFO = 0x81
 FRAME_BAUD_STATUS = 0x82
 FRAME_LCD_SHOT_BEGIN = 0x90
 FRAME_FPGA_CAPTURE_BEGIN = 0x91
+FRAME_DMM_DATA = 0x93
 FRAME_DATA = 0xC0
 FRAME_ERROR = 0xFF
 FRAME_MAX_CONTROL = 64
@@ -1457,7 +1459,13 @@ FRAME_CONTAINER_FPGA_CAPTURE = 2
 FRAME_PERSIST = 0x17
 FRAME_PERSIST_BEGIN = 0x97
 FRAME_CONTAINER_FLASH = 3
+CAP_DMM = 0x20
 CAP_FLASH = 0x80
+DMM_FS9922_LEN = 14
+DMM_DATA_LEN = 2 + DMM_FS9922_LEN
+DMM_FLAG_VALID = 0x01
+DMM_FLAG_ENABLED = 0x02
+DMM_FLAG_FULLSCREEN = 0x04
 
 PERSIST_MAGIC = b"ZWFLSH\0\0"
 PERSIST_VERSION = 1
@@ -1682,6 +1690,7 @@ class ScopeLink:
         self.parser = FrameParser()
         self.seq = 0
         self.wave_xid = None
+        self.caps = None
         self.baud = getattr(ser, "baudrate", None) or SCOPE_BOOT_BAUD
 
     def next_seq(self):
@@ -1729,6 +1738,7 @@ class ScopeLink:
             if frame.type != FRAME_INFO or len(frame.payload) < 9:
                 raise LinkError("unexpected reply 0x%02X to HELLO" % frame.type)
             version, max_control, max_data, caps = struct.unpack_from("<BHHI", frame.payload, 0)
+            self.caps = caps
             return dict(version=version, max_control=max_control,
                         max_data=max_data, caps=caps)
         raise FrameTimeout("no INFO after %d attempts" % attempts)
@@ -1757,6 +1767,18 @@ class ScopeLink:
         return False
 
 
+
+    def dmm_read(self, timeout=None, caps=None):
+        eff_caps = self.caps if caps is None else caps
+        if eff_caps is not None and not (eff_caps & CAP_DMM):
+            raise RemoteError("framed DMM reading unsupported by firmware (caps: 0x%02X)" % eff_caps)
+        timeout = timeout if timeout is not None else wire_timeout(self.baud)
+        _, frame, _ = self.request(FRAME_DMM_READ, timeout)
+        if frame.type != FRAME_DMM_DATA or len(frame.payload) < DMM_DATA_LEN:
+            raise LinkError("unexpected reply 0x%02X (%d B) to DMM_READ" % (frame.type, len(frame.payload)))
+        flags, mode_index = struct.unpack_from("<BB", frame.payload, 0)
+        packet = frame.payload[2:2 + DMM_FS9922_LEN]
+        return dict(flags=flags, mode_index=mode_index, packet=packet)
 
     def persist(self, addr=PERSIST_BASE, length=None, timeout=5.0, caps=None,
                 stats=None, debug=False, retries=2):
@@ -1969,6 +1991,76 @@ def drain_serial(ser, idle=0.2, limit=1.0):
             time.sleep(idle)
             if not ser.in_waiting:
                 return
+
+
+def format_fs9922_packet(packet):
+    if len(packet) != DMM_FS9922_LEN or packet[5] != 0x20 or packet[12:14] != b"\r\n":
+        raise LinkError("invalid FS9922 packet (%s)" % packet.hex())
+    sign = chr(packet[0]) if packet[0] in (0x2B, 0x2D) else "?"
+    digits = packet[1:5].decode("ascii", "replace")
+    point_map = {ord("0"): 0, ord("1"): 1, ord("2"): 2, ord("4"): 3}
+    dp = point_map.get(packet[6])
+    if digits == "?0:?" or any(c not in "0123456789" for c in digits):
+        value_text = "OL"
+    elif dp is None or dp == 0:
+        value_text = sign + digits
+    else:
+        value_text = sign + digits[:dp] + "." + digits[dp:]
+
+    sb1, sb2, sb3, sb4 = packet[7], packet[8], packet[9], packet[10]
+    prefix = ""
+    if sb2 & 0x02: prefix = "n"
+    elif sb3 & 0x80: prefix = "u"
+    elif sb3 & 0x40: prefix = "m"
+    elif sb3 & 0x20: prefix = "k"
+    elif sb3 & 0x10: prefix = "M"
+
+    unit = ""
+    if sb4 & 0x80: unit = "V"
+    elif sb4 & 0x40: unit = "A"
+    elif sb4 & 0x20: unit = "Ohm"
+    elif sb4 & 0x10: unit = "hFE"
+    elif sb4 & 0x08: unit = "Hz"
+    elif sb4 & 0x04: unit = "F"
+    elif sb4 & 0x02: unit = "C"
+    elif sb4 & 0x01: unit = "F"
+    elif sb3 & 0x02: unit = "%"
+
+    flags = []
+    if sb1 & 0x10: flags.append("DC")
+    if sb1 & 0x08: flags.append("AC")
+    if sb1 & 0x20: flags.append("AUTO")
+    if sb1 & 0x04: flags.append("REL")
+    if sb1 & 0x02: flags.append("HOLD")
+    if sb3 & 0x08: flags.append("BEEP")
+    if sb3 & 0x04: flags.append("DIODE")
+    if sb2 & 0x20: flags.append("MAX")
+    if sb2 & 0x10: flags.append("MIN")
+    if sb2 & 0x04: flags.append("BAT")
+
+    unit_text = prefix + unit
+    parts = [value_text]
+    if unit_text:
+        parts.append(unit_text)
+    if flags:
+        parts.append("[" + " ".join(flags) + "]")
+    return " ".join(parts)
+
+
+def dmm_capture_reading(link, debug=False):
+    reading = link.dmm_read()
+    flags = reading["flags"]
+    mode = reading["mode_index"]
+    pkt = reading["packet"]
+    state = "fullscreen" if (flags & DMM_FLAG_FULLSCREEN) else ("enabled" if (flags & DMM_FLAG_ENABLED) else "off")
+    if not (flags & DMM_FLAG_VALID):
+        print(f"DMM: no valid reading (mode={mode}, ui={state})")
+        return
+    text = format_fs9922_packet(pkt)
+    if debug:
+        print(f"DMM: {text} (mode={mode}, ui={state}, raw={pkt.hex()})")
+    else:
+        print(f"DMM: {text} (ui={state})")
 
 
 def lcd_screenshot_rle_decode(encoded, expect):
@@ -3964,9 +4056,10 @@ def main():
                 continue
             baud_text = baud_label(active_baud)
             print(f"\nZeeweii DSO3D12 connected. ({baud_text} baud)")
-            print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, or open a saved screenshot to download ('q' to quit):")
+            print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, 'd' for a DMM reading, or open a saved screenshot to download ('q' to quit):")
             lcd_screenshot_pending = False
             fpga_capture_pending = False
+            dmm_read_pending = False
             push_buf = bytearray()
             push_last_rx = time.monotonic()
             push_notified = False
@@ -3982,10 +4075,12 @@ def main():
                                     fpga_capture_pending = True
                                 elif key.lower() == "l":
                                     lcd_screenshot_pending = True
+                                elif key.lower() == "d":
+                                    dmm_read_pending = True
                                 elif key.lower() == "q":
                                     raise KeyboardInterrupt
                                 else:
-                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, or open a saved screenshot to download ('q' to quit):")
+                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, 'd' for a DMM reading, or open a saved screenshot to download ('q' to quit):")
                         else:
                             try:
                                 ready, _, _ = select.select([sys.stdin], [], [], 0)
@@ -4008,8 +4103,10 @@ def main():
                                     fpga_capture_pending = True
                                 elif cmd in ("l", "lcd", "screenshot"):
                                     lcd_screenshot_pending = True
+                                elif cmd in ("d", "dmm"):
+                                    dmm_read_pending = True
                                 else:
-                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, or open a saved screenshot to download ('q' to quit):")
+                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, 'd' for a DMM reading, or open a saved screenshot to download ('q' to quit):")
                     if ser.in_waiting:
                         chunk = ser.read(ser.in_waiting)
                         if chunk:
@@ -4036,6 +4133,14 @@ def main():
                             except Exception as e:
                                 print(f"Push data error: {e}")
                     line_idle = (not push_buf and not ser.in_waiting and time.monotonic() - push_last_rx >= PUSH_IDLE)
+                    if dmm_read_pending and line_idle:
+                        dmm_read_pending = False
+                        try: dmm_capture_reading(link, args.debug)
+                        except serial_exceptions: raise
+                        except (LinkError, FrameTimeout, ScopeError) as e:
+                            print(f"DMM reading failed: {e}")
+                        except Exception as e:
+                            print(f"DMM reading failed: {e}")
                     if lcd_screenshot_pending and line_idle:
                         lcd_screenshot_pending = False
                         try: lcd_capture_screenshot(link, output_prefix(args, LCD_SCREENSHOT_PREFIX), args.debug)

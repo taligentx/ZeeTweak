@@ -47,5 +47,6 @@ extern const volatile uint8_t dmm_digit_2, dmm_digit_3;
 extern const volatile uint8_t dmm_dp_0[];
 extern volatile uint8_t keypress_with_short_long_flag;
 void zw_scope_fetch_samples_generic(int32_t offset, uint32_t count);
+void zw_dmm_parse_rx_packet(const uint8_t *frame);
 
 #endif
