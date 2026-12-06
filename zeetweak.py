@@ -43,6 +43,7 @@ import os
 import re
 import sys
 import select
+import threading
 import zlib
 import base64
 import hashlib
@@ -2753,7 +2754,701 @@ def fpga_capture_request(link, prefix, args):
     fpga_capture_process_buffer(data, stem, args)
 
 
+WINUSB_PORT = "winusb"
+CH340_VID = 0x1A86
+CH340_PID = 0x7523
+
+
+def ch340_baud_divisor(baud):
+    """Compute CH340 0x1312 divisor register word for a 48 MHz clock."""
+    if baud <= 0:
+        raise ValueError("invalid CH340 baud rate: %r" % (baud,))
+    best = None
+    best_err = float("inf")
+    for fact in (0, 1):
+        for ps in (3, 2, 1, 0):
+            scale = 1 << (12 - 3 * ps - fact)
+            div = round(48_000_000 / (scale * baud))
+            min_div = 9 if fact else 2
+            if div < min_div:
+                div = min_div
+            elif div > 256:
+                div = 256
+            actual = 48_000_000 / (scale * div)
+            err = abs(actual - baud) / baud
+            if err < best_err:
+                best_err = err
+                low = 0x80 | (fact << 2) | ps
+                high = (256 - div) & 0xFF
+                best = (high << 8) | low
+    return best
+
+
+def is_winusb_port(port):
+    return isinstance(port, str) and port.strip().lower() in (WINUSB_PORT, "usb")
+
+
+def _winusb_find_ch340_paths():
+    """Locate Windows WinUSB device interface paths for CH340 (1A86:7523)."""
+    if not WINDOWS:
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+
+    DIGCF_PRESENT = 0x00000002
+    DIGCF_ALLCLASSES = 0x00000004
+    DIGCF_DEVICEINTERFACE = 0x00000010
+    SPDRP_HARDWAREID = 0x00000001
+    SPDRP_SERVICE = 0x00000004
+    DICS_FLAG_GLOBAL = 0x00000001
+    DIREG_DEV = 0x00000001
+    KEY_READ = 0x20019
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    PTR_SIZE = ctypes.sizeof(ctypes.c_void_p)
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class SP_DEVINFO_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("ClassGuid", GUID),
+            ("DevInst", wintypes.DWORD),
+            ("Reserved", ctypes.c_void_p),
+        ]
+
+    class SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("InterfaceClassGuid", GUID),
+            ("Flags", wintypes.DWORD),
+            ("Reserved", ctypes.c_void_p),
+        ]
+
+    setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.POINTER(GUID), wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
+    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
+    setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(SP_DEVINFO_DATA)]
+    setupapi.SetupDiEnumDeviceInfo.restype = wintypes.BOOL
+    setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(SP_DEVINFO_DATA), wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    setupapi.SetupDiGetDeviceRegistryPropertyW.restype = wintypes.BOOL
+    setupapi.SetupDiOpenDevRegKey.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(SP_DEVINFO_DATA), wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    ]
+    setupapi.SetupDiOpenDevRegKey.restype = ctypes.c_void_p
+    setupapi.SetupDiEnumDeviceInterfaces.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(GUID),
+        wintypes.DWORD, ctypes.POINTER(SP_DEVICE_INTERFACE_DATA),
+    ]
+    setupapi.SetupDiEnumDeviceInterfaces.restype = wintypes.BOOL
+    setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(SP_DEVICE_INTERFACE_DATA), ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    setupapi.SetupDiGetDeviceInterfaceDetailW.restype = wintypes.BOOL
+    advapi32.RegQueryValueExW.argtypes = [
+        ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.RegQueryValueExW.restype = wintypes.LONG
+    advapi32.RegCloseKey.argtypes = [ctypes.c_void_p]
+    advapi32.RegCloseKey.restype = wintypes.LONG
+    ole32.CLSIDFromString.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(GUID)]
+    ole32.CLSIDFromString.restype = ctypes.c_long
+    _ = kernel32
+
+    def read_dev_prop_wstr(hinfo, devinfo, prop):
+        needed = wintypes.DWORD(0)
+        setupapi.SetupDiGetDeviceRegistryPropertyW(
+            hinfo, ctypes.byref(devinfo), prop, None, None, 0, ctypes.byref(needed)
+        )
+        if needed.value == 0:
+            return ""
+        buf = ctypes.create_string_buffer(needed.value)
+        if not setupapi.SetupDiGetDeviceRegistryPropertyW(
+            hinfo, ctypes.byref(devinfo), prop, None, buf, needed.value, None
+        ):
+            return ""
+        return buf.raw.decode("utf-16-le", "ignore")
+
+    def parse_guid(text):
+        g = GUID()
+        if ole32.CLSIDFromString(text, ctypes.byref(g)) == 0:
+            return g
+        return None
+
+    target_tag = "vid_%04x&pid_%04x" % (CH340_VID, CH340_PID)
+    guid_strings = []
+
+    hdevs = setupapi.SetupDiGetClassDevsW(None, "USB", None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
+    if hdevs != INVALID_HANDLE_VALUE and hdevs:
+        try:
+            idx = 0
+            while True:
+                devinfo = SP_DEVINFO_DATA()
+                devinfo.cbSize = ctypes.sizeof(SP_DEVINFO_DATA)
+                if not setupapi.SetupDiEnumDeviceInfo(hdevs, idx, ctypes.byref(devinfo)):
+                    break
+                idx += 1
+                hwid = read_dev_prop_wstr(hdevs, devinfo, SPDRP_HARDWAREID).lower()
+                if target_tag not in hwid:
+                    continue
+                service = read_dev_prop_wstr(hdevs, devinfo, SPDRP_SERVICE).rstrip("\x00").lower()
+                if service != "winusb":
+                    continue
+                hkey = setupapi.SetupDiOpenDevRegKey(
+                    hdevs, ctypes.byref(devinfo), DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ
+                )
+                if hkey and hkey != INVALID_HANDLE_VALUE:
+                    try:
+                        for val_name in ("DeviceInterfaceGUIDs", "DeviceInterfaceGUID"):
+                            size = wintypes.DWORD(0)
+                            if advapi32.RegQueryValueExW(hkey, val_name, None, None, None, ctypes.byref(size)) == 0 and size.value:
+                                raw = ctypes.create_string_buffer(size.value)
+                                if advapi32.RegQueryValueExW(hkey, val_name, None, None, raw, ctypes.byref(size)) == 0:
+                                    text = raw.raw[:size.value].decode("utf-16-le", "ignore")
+                                    for item in text.split("\x00"):
+                                        item = item.strip()
+                                        if item and item not in guid_strings:
+                                            guid_strings.append(item)
+                    finally:
+                        advapi32.RegCloseKey(hkey)
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(hdevs)
+
+    # Always include standard USB device interface GUID as fallback
+    usb_guid = "{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
+    if usb_guid not in guid_strings:
+        guid_strings.append(usb_guid)
+
+    paths = []
+    detail_cb = 8 if PTR_SIZE == 8 else 6
+    for gstr in guid_strings:
+        guid = parse_guid(gstr)
+        if guid is None:
+            continue
+        hif = setupapi.SetupDiGetClassDevsW(
+            ctypes.byref(guid), None, None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+        )
+        if hif == INVALID_HANDLE_VALUE or not hif:
+            continue
+        try:
+            idx = 0
+            while True:
+                ifdata = SP_DEVICE_INTERFACE_DATA()
+                ifdata.cbSize = ctypes.sizeof(SP_DEVICE_INTERFACE_DATA)
+                if not setupapi.SetupDiEnumDeviceInterfaces(hif, None, ctypes.byref(guid), idx, ctypes.byref(ifdata)):
+                    break
+                idx += 1
+                req = wintypes.DWORD(0)
+                setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    hif, ctypes.byref(ifdata), None, 0, ctypes.byref(req), None
+                )
+                if req.value <= 4:
+                    continue
+                buf = ctypes.create_string_buffer(req.value)
+                struct.pack_into("<I", buf, 0, detail_cb)
+                if not setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    hif, ctypes.byref(ifdata), buf, req.value, None, None
+                ):
+                    continue
+                path = buf.raw[4:req.value].decode("utf-16-le", "ignore").split("\x00", 1)[0]
+                if target_tag in path.lower() and path not in paths:
+                    paths.append(path)
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(hif)
+    return paths
+
+
+class WinUsbCh340Serial:
+    """Direct Windows WinUSB CH340 driver exposing a pyserial-like interface."""
+
+    NUM_RX_SLOTS = 32
+    RX_PIPE_POLICY_AUTO_CLEAR_STALL = 0x02
+    PIPE_POLICY_TRANSFER_TIMEOUT = 0x03
+    RX_PIPE_POLICY_RAW_IO = 0x07
+
+    def __init__(self, baud=SCOPE_BOOT_BAUD, timeout=1.0, device_path=None):
+        if not WINDOWS:
+            raise LinkError("WinUSB transport (--usb) is only available on Windows")
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._winusb = ctypes.WinDLL("winusb", use_last_error=True)
+        self._bind_api()
+
+        self.port = WINUSB_PORT
+        self.timeout = timeout
+        self._baud = int(baud)
+        self._dev_handle = None
+        self._winusb_handle = None
+        self._in_pipe = 0x82
+        self._out_pipe = 0x02
+        self._in_pkt_size = 32
+        self._tx_event = None
+        self._stop_event = None
+        self._rx_buf = bytearray()
+        self._rx_lock = threading.Lock()
+        self._rx_cond = threading.Condition(self._rx_lock)
+        self._rx_error = None
+        self._reader_thread = None
+        self._closed = False
+        self.is_open = False
+
+        self._open(device_path)
+
+    def _bind_api(self):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        k32 = self._k32
+        wu = self._winusb
+
+        class OVERLAPPED(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        class WINUSB_SETUP_PACKET(ctypes.Structure):
+            _pack_ = 1
+            _fields_ = [
+                ("RequestType", ctypes.c_ubyte),
+                ("Request", ctypes.c_ubyte),
+                ("Value", ctypes.c_ushort),
+                ("Index", ctypes.c_ushort),
+                ("Length", ctypes.c_ushort),
+            ]
+
+        class USB_INTERFACE_DESCRIPTOR(ctypes.Structure):
+            _pack_ = 1
+            _fields_ = [
+                ("bLength", ctypes.c_ubyte),
+                ("bDescriptorType", ctypes.c_ubyte),
+                ("bInterfaceNumber", ctypes.c_ubyte),
+                ("bAlternateSetting", ctypes.c_ubyte),
+                ("bNumEndpoints", ctypes.c_ubyte),
+                ("bInterfaceClass", ctypes.c_ubyte),
+                ("bInterfaceSubClass", ctypes.c_ubyte),
+                ("bInterfaceProtocol", ctypes.c_ubyte),
+                ("iInterface", ctypes.c_ubyte),
+            ]
+
+        class WINUSB_PIPE_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PipeType", ctypes.c_int),
+                ("PipeId", ctypes.c_ubyte),
+                ("MaximumPacketSize", ctypes.c_ushort),
+                ("Interval", ctypes.c_ubyte),
+            ]
+
+        self._OVERLAPPED = OVERLAPPED
+        self._SETUP_PACKET = WINUSB_SETUP_PACKET
+        self._IF_DESC = USB_INTERFACE_DESCRIPTOR
+        self._PIPE_INFO = WINUSB_PIPE_INFORMATION
+
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.SetEvent.restype = wintypes.BOOL
+        k32.ResetEvent.argtypes = [wintypes.HANDLE]
+        k32.ResetEvent.restype = wintypes.BOOL
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD]
+        k32.WaitForMultipleObjects.restype = wintypes.DWORD
+        k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k32.CancelIoEx.restype = wintypes.BOOL
+
+        wu.WinUsb_Initialize.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)]
+        wu.WinUsb_Initialize.restype = wintypes.BOOL
+        wu.WinUsb_Free.argtypes = [ctypes.c_void_p]
+        wu.WinUsb_Free.restype = wintypes.BOOL
+        wu.WinUsb_QueryInterfaceSettings.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.POINTER(USB_INTERFACE_DESCRIPTOR)]
+        wu.WinUsb_QueryInterfaceSettings.restype = wintypes.BOOL
+        wu.WinUsb_QueryPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_ubyte, ctypes.POINTER(WINUSB_PIPE_INFORMATION)]
+        wu.WinUsb_QueryPipe.restype = wintypes.BOOL
+        wu.WinUsb_SetPipePolicy.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p]
+        wu.WinUsb_SetPipePolicy.restype = wintypes.BOOL
+        wu.WinUsb_AbortPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+        wu.WinUsb_AbortPipe.restype = wintypes.BOOL
+        wu.WinUsb_FlushPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+        wu.WinUsb_FlushPipe.restype = wintypes.BOOL
+        wu.WinUsb_ControlTransfer.argtypes = [
+            ctypes.c_void_p, WINUSB_SETUP_PACKET, ctypes.c_void_p,
+            wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), ctypes.c_void_p,
+        ]
+        wu.WinUsb_ControlTransfer.restype = wintypes.BOOL
+        wu.WinUsb_ReadPipe.argtypes = [
+            ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p,
+            wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), ctypes.POINTER(OVERLAPPED),
+        ]
+        wu.WinUsb_ReadPipe.restype = wintypes.BOOL
+        wu.WinUsb_WritePipe.argtypes = [
+            ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p,
+            wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), ctypes.POINTER(OVERLAPPED),
+        ]
+        wu.WinUsb_WritePipe.restype = wintypes.BOOL
+        wu.WinUsb_GetOverlappedResult.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(OVERLAPPED),
+            ctypes.POINTER(wintypes.ULONG), wintypes.BOOL,
+        ]
+        wu.WinUsb_GetOverlappedResult.restype = wintypes.BOOL
+
+    def _open(self, device_path):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        GENERIC_READ = 0x80000000
+        GENERIC_WRITE = 0x40000000
+        FILE_SHARE_READ = 0x00000001
+        FILE_SHARE_WRITE = 0x00000002
+        OPEN_EXISTING = 3
+        FILE_FLAG_OVERLAPPED = 0x40000000
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        candidates = [device_path] if device_path else _winusb_find_ch340_paths()
+        if not candidates:
+            raise LinkError("no WinUSB CH340 device (1A86:7523) found; check USB connection and Zadig WinUSB driver")
+
+        last_err = None
+        for path in candidates:
+            hdev = self._k32.CreateFileW(
+                path, GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, None,
+                OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None,
+            )
+            if hdev == INVALID_HANDLE_VALUE or not hdev:
+                last_err = ctypes.get_last_error()
+                continue
+            hwu = ctypes.c_void_p(0)
+            if not self._winusb.WinUsb_Initialize(hdev, ctypes.byref(hwu)):
+                last_err = ctypes.get_last_error()
+                self._k32.CloseHandle(hdev)
+                continue
+            self._dev_handle = hdev
+            self._winusb_handle = hwu.value
+            self.device_path = path
+            break
+
+        if not self._winusb_handle:
+            raise LinkError("cannot initialize WinUSB CH340 device (Win32 error %s); ensure zeebench or another app does not hold it open" % (last_err,))
+
+        try:
+            self._discover_pipes()
+            self._configure_pipes()
+            self._ch340_init(self._baud)
+            self._tx_event = self._k32.CreateEventW(None, True, False, None)
+            self._stop_event = self._k32.CreateEventW(None, True, False, None)
+            self.is_open = True
+            self._reader_thread = threading.Thread(
+                target=self._reader_loop, name="winusb-ch340-rx", daemon=True
+            )
+            self._reader_thread.start()
+        except Exception:
+            self.close()
+            raise
+
+    def _discover_pipes(self):
+        ctypes = self._ctypes
+        if_desc = self._IF_DESC()
+        if not self._winusb.WinUsb_QueryInterfaceSettings(self._winusb_handle, 0, ctypes.byref(if_desc)):
+            return
+        for i in range(if_desc.bNumEndpoints):
+            pinfo = self._PIPE_INFO()
+            if self._winusb.WinUsb_QueryPipe(self._winusb_handle, 0, i, ctypes.byref(pinfo)):
+                if pinfo.PipeType == 2:  # UsbdPipeTypeBulk
+                    if pinfo.PipeId & 0x80:
+                        self._in_pipe = pinfo.PipeId
+                        if pinfo.MaximumPacketSize > 0:
+                            self._in_pkt_size = pinfo.MaximumPacketSize
+                    else:
+                        self._out_pipe = pinfo.PipeId
+
+    def _configure_pipes(self):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        one = ctypes.c_ubyte(1)
+        self._winusb.WinUsb_SetPipePolicy(
+            self._winusb_handle, self._in_pipe, self.RX_PIPE_POLICY_RAW_IO, 1, ctypes.byref(one)
+        )
+        self._winusb.WinUsb_SetPipePolicy(
+            self._winusb_handle, self._in_pipe, self.RX_PIPE_POLICY_AUTO_CLEAR_STALL, 1, ctypes.byref(one)
+        )
+        tx_timeout = wintypes.ULONG(1000)
+        self._winusb.WinUsb_SetPipePolicy(
+            self._winusb_handle, self._out_pipe, self.PIPE_POLICY_TRANSFER_TIMEOUT,
+            ctypes.sizeof(tx_timeout), ctypes.byref(tx_timeout),
+        )
+        self._winusb.WinUsb_FlushPipe(self._winusb_handle, self._in_pipe)
+
+    def _ctrl_out(self, req, val, idx):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        pkt = self._SETUP_PACKET(0x40, req, val & 0xFFFF, idx & 0xFFFF, 0)
+        xfer = wintypes.ULONG(0)
+        if not self._winusb.WinUsb_ControlTransfer(
+            self._winusb_handle, pkt, None, 0, ctypes.byref(xfer), None
+        ):
+            raise OSError("WinUSB control OUT 0x%02X failed (err %d)" % (req, ctypes.get_last_error()))
+
+    def _ctrl_in(self, req, val, idx, length):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        pkt = self._SETUP_PACKET(0xC0, req, val & 0xFFFF, idx & 0xFFFF, length)
+        buf = ctypes.create_string_buffer(length)
+        xfer = wintypes.ULONG(0)
+        if not self._winusb.WinUsb_ControlTransfer(
+            self._winusb_handle, pkt, buf, length, ctypes.byref(xfer), None
+        ):
+            raise OSError("WinUSB control IN 0x%02X failed (err %d)" % (req, ctypes.get_last_error()))
+        return buf.raw[:xfer.value]
+
+    def _ch340_init(self, baud):
+        self._ctrl_in(0x5F, 0x0000, 0x0000, 2)
+        self._ctrl_out(0xA1, 0x0000, 0x0000)
+        self._ctrl_out(0x9A, 0x1312, ch340_baud_divisor(baud))
+        self._ctrl_out(0x9A, 0x2518, 0x00C3)
+        self._ctrl_out(0x9A, 0x2727, 0x0000)
+        self._ctrl_out(0xA4, 0x00FF, 0x0000)  # DTR & RTS inactive (active-low)
+
+    @property
+    def baudrate(self):
+        return self._baud
+
+    @baudrate.setter
+    def baudrate(self, rate):
+        rate = int(rate)
+        if not self.is_open:
+            self._baud = rate
+            return
+        self._ctrl_out(0x9A, 0x1312, ch340_baud_divisor(rate))
+        self._baud = rate
+
+    def _reader_loop(self):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        ERROR_IO_PENDING = 997
+        WAIT_OBJECT_0 = 0
+        INFINITE = 0xFFFFFFFF
+
+        pkt_len = self._in_pkt_size
+        slots = []
+        for _ in range(self.NUM_RX_SLOTS):
+            ev = self._k32.CreateEventW(None, True, False, None)
+            ov = self._OVERLAPPED()
+            ov.hEvent = ev
+            buf = ctypes.create_string_buffer(pkt_len)
+            slots.append((buf, ov, ev))
+
+        def submit(idx):
+            buf, ov, ev = slots[idx]
+            self._k32.ResetEvent(ev)
+            ov.Internal = 0
+            ov.InternalHigh = 0
+            ov.Offset = 0
+            ov.OffsetHigh = 0
+            xfer = wintypes.ULONG(0)
+            ok = self._winusb.WinUsb_ReadPipe(
+                self._winusb_handle, self._in_pipe, buf, pkt_len,
+                ctypes.byref(xfer), ctypes.byref(ov),
+            )
+            if ok:
+                self._k32.SetEvent(ev)
+                return True
+            err = ctypes.get_last_error()
+            if err == ERROR_IO_PENDING:
+                return True
+            return err
+
+        try:
+            for i in range(self.NUM_RX_SLOTS):
+                res = submit(i)
+                if res is not True:
+                    with self._rx_cond:
+                        self._rx_error = OSError("WinUSB ReadPipe submit failed (err %d)" % res)
+                        self._rx_cond.notify_all()
+                    return
+
+            head = 0
+            handles_type = wintypes.HANDLE * 2
+            while not self._closed:
+                buf, ov, ev = slots[head]
+                handles = handles_type(self._stop_event, ev)
+                wait_rc = self._k32.WaitForMultipleObjects(2, handles, False, INFINITE)
+                if wait_rc == WAIT_OBJECT_0 or self._closed:
+                    break
+                if wait_rc != WAIT_OBJECT_0 + 1:
+                    with self._rx_cond:
+                        self._rx_error = OSError("WinUSB wait failed (rc 0x%X)" % wait_rc)
+                        self._rx_cond.notify_all()
+                    break
+
+                xfer = wintypes.ULONG(0)
+                if not self._winusb.WinUsb_GetOverlappedResult(
+                    self._winusb_handle, ctypes.byref(ov), ctypes.byref(xfer), False
+                ):
+                    if self._closed:
+                        break
+                    err = ctypes.get_last_error()
+                    with self._rx_cond:
+                        self._rx_error = OSError("WinUSB RX error (err %d)" % err)
+                        self._rx_cond.notify_all()
+                    break
+
+                if xfer.value > 0:
+                    chunk = buf.raw[:xfer.value]
+                    with self._rx_cond:
+                        self._rx_buf.extend(chunk)
+                        self._rx_cond.notify_all()
+
+                res = submit(head)
+                if res is not True:
+                    if not self._closed:
+                        with self._rx_cond:
+                            self._rx_error = OSError("WinUSB ReadPipe resubmit failed (err %d)" % res)
+                            self._rx_cond.notify_all()
+                    break
+                head = (head + 1) % self.NUM_RX_SLOTS
+        finally:
+            if self._winusb_handle:
+                self._winusb.WinUsb_AbortPipe(self._winusb_handle, self._in_pipe)
+            if self._dev_handle:
+                self._k32.CancelIoEx(self._dev_handle, None)
+            for _, _, ev in slots:
+                if ev:
+                    self._k32.CloseHandle(ev)
+
+    @property
+    def in_waiting(self):
+        with self._rx_lock:
+            if self._rx_error is not None and not self._rx_buf:
+                raise self._rx_error
+            return len(self._rx_buf)
+
+    def read(self, size=1):
+        if size <= 0:
+            return b""
+        deadline = None if self.timeout is None else (time.monotonic() + max(0.0, self.timeout))
+        with self._rx_cond:
+            while len(self._rx_buf) < size:
+                if self._rx_error is not None:
+                    if self._rx_buf:
+                        break
+                    raise self._rx_error
+                if self._closed:
+                    break
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._rx_cond.wait(rem)
+                else:
+                    self._rx_cond.wait(0.05)
+            n = min(size, len(self._rx_buf))
+            out = bytes(self._rx_buf[:n])
+            del self._rx_buf[:n]
+            return out
+
+    def write(self, data):
+        if not self.is_open:
+            raise OSError("WinUSB port is closed")
+        data = bytes(data)
+        if not data:
+            return 0
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        ERROR_IO_PENDING = 997
+        buf = ctypes.create_string_buffer(data, len(data))
+        ov = self._OVERLAPPED()
+        ov.hEvent = self._tx_event
+        self._k32.ResetEvent(self._tx_event)
+        xfer = wintypes.ULONG(0)
+        ok = self._winusb.WinUsb_WritePipe(
+            self._winusb_handle, self._out_pipe, buf, len(data),
+            ctypes.byref(xfer), ctypes.byref(ov),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            if err != ERROR_IO_PENDING:
+                raise OSError("WinUSB WritePipe failed (err %d)" % err)
+            if not self._winusb.WinUsb_GetOverlappedResult(
+                self._winusb_handle, ctypes.byref(ov), ctypes.byref(xfer), True
+            ):
+                raise OSError("WinUSB WritePipe result failed (err %d)" % ctypes.get_last_error())
+        return xfer.value
+
+    def flush(self):
+        pass
+
+    def reset_input_buffer(self):
+        with self._rx_lock:
+            self._rx_buf.clear()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.is_open = False
+        if self._stop_event:
+            self._k32.SetEvent(self._stop_event)
+        if self._winusb_handle:
+            try:
+                self._winusb.WinUsb_AbortPipe(self._winusb_handle, self._in_pipe)
+            except Exception:
+                pass
+        if self._dev_handle:
+            try:
+                self._k32.CancelIoEx(self._dev_handle, None)
+            except Exception:
+                pass
+        if self._reader_thread is not None and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=1.0)
+        if self._winusb_handle:
+            self._winusb.WinUsb_Free(self._winusb_handle)
+            self._winusb_handle = None
+        if self._dev_handle:
+            self._k32.CloseHandle(self._dev_handle)
+            self._dev_handle = None
+        if self._tx_event:
+            self._k32.CloseHandle(self._tx_event)
+            self._tx_event = None
+        if self._stop_event:
+            self._k32.CloseHandle(self._stop_event)
+            self._stop_event = None
+        with self._rx_cond:
+            self._rx_cond.notify_all()
+
+
 def _open_scope_once(port, baud, timeout, toggle_lines):
+    if is_winusb_port(port):
+        return WinUsbCh340Serial(baud=baud, timeout=timeout)
     ser = serial.Serial(None, baud, bytesize=8, parity="N", stopbits=1,
                         timeout=timeout)
     ser.port = port
@@ -2798,6 +3493,8 @@ SCOPE_HELLO_PAUSE = 1.0
 def looks_like_serial_port(port):
     if not port:
         return False
+    if is_winusb_port(port):
+        return True
     if port.startswith("/dev/") or port.startswith("\\\\."):
         return True
     if port.startswith(("cu.", "tty.")):
@@ -2822,6 +3519,8 @@ def scope_port_nodes(port):
 
 
 def wait_for_scope_port(port, poll=SCOPE_WAIT_POLL, drop=SCOPE_WAIT_DROP):
+    if is_winusb_port(port):
+        return None
     if not sys.stdin.isatty():
         return None
     nodes = scope_port_nodes(port)
@@ -2871,6 +3570,11 @@ def wait_for_scope_port(port, poll=SCOPE_WAIT_POLL, drop=SCOPE_WAIT_DROP):
 
 
 def open_scope_port(port, baud=SCOPE_BOOT_BAUD, timeout=10, toggle_lines=False, quiet=False):
+    if is_winusb_port(port):
+        try:
+            return WinUsbCh340Serial(baud=baud, timeout=timeout)
+        except serial_exceptions as e:
+            raise LinkError("cannot open WinUSB CH340 (%s)" % e)
     targets = [node for node in scope_port_nodes(port) if os.path.exists(node)]
     if not targets:
         targets = [port]
@@ -3326,6 +4030,10 @@ def choose_serial_port(infos, prompt="Port to flash"):
 
 
 def resolve_flash_port(args):
+    if args.port and is_winusb_port(args.port):
+        if not _winusb_find_ch340_paths():
+            raise FlashError(FLASH_NO_PORT, "WinUSB CH340 device not found, hold power button and retry.")
+        return WINUSB_PORT
     infos = list_serial_ports()
     if args.port:
         wanted = normalize_scope_port(args.port.strip())
@@ -3880,6 +4588,7 @@ def main():
     parser = argparse.ArgumentParser(description="Waveform/Screenshot Capture + Flashing for Zeeweii scopes")
     parser.add_argument("source", nargs="?", help="Serial port, saved waveform .bin file/directory, .fls firmware to flash")
     parser.add_argument("--port", nargs="?", const=PORT_LIST, default=None, metavar="PORT", help="Scope serial port, leave blank to list valid ports")
+    parser.add_argument("--usb", action="store_true", help="Connect directly to CH340 via Windows WinUSB driver (no COM port needed)")
     parser.add_argument("--baud", type=baud_arg, default=None, help="Serial port baud rate 115200-2M (default 1M)")
     parser.add_argument("--output", default=DEFAULT_OUTPUT, help="Output filename prefix")
     parser.add_argument("--sidecar", action="store_true", help="Write .txt/.csv data files")
@@ -3899,6 +4608,16 @@ def main():
     parser.add_argument("--dso2512g_v2", action="store_true", help="DSO2512G v2.x firmware")
     parser.add_argument("--debug", action="store_true", help="Display debug output")
     args = parser.parse_args()
+
+    if args.usb:
+        if args.port is not None:
+            parser.error("cannot combine --usb and --port")
+        if args.source is not None and is_flash_container(args.source):
+            args.port = WINUSB_PORT
+        elif args.source is None:
+            args.source = WINUSB_PORT
+        else:
+            parser.error("--usb cannot be combined with source %r (except a .fls firmware file)" % args.source)
 
     preset = None
     if len(sys.argv) == 1:
