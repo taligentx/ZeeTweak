@@ -1793,7 +1793,7 @@ class ScopeLink:
             raise RemoteError("fast live envelope unsupported by firmware (caps: 0x%02X)" % eff_caps)
         return self.fetch_retry(FRAME_ENVELOPE, FRAME_ENVELOPE_BEGIN,
                                 FRAME_CONTAINER_ENVELOPE, timeout, stats=stats,
-                                retries=retries, debug=debug)
+                                retries=retries, debug=debug, tail_wait=False)
 
     def dmm_read(self, timeout=None, caps=None):
         eff_caps = self.caps if caps is None else caps
@@ -1837,7 +1837,7 @@ class ScopeLink:
         raise LinkError("request failed")
 
     def fetch(self, req_type, begin_type, container, timeout, stats=None,
-              payload=b""):
+              payload=b"", tail_wait=True):
         if stats is None:
             stats = {}
         stats.update(frames=0, request_tries=0, busy_retries=0,
@@ -1903,20 +1903,21 @@ class ScopeLink:
 
         stats["frames"] = expected
 
-        end = time.monotonic() + 3.0 * t_ack
-        while time.monotonic() < end:
-            try:
-                frame = wait_frame(self.ser, self.parser, min(0.05, max(0.01, end - time.monotonic())))
-            except FrameTimeout:
-                continue
-            if frame.type == FRAME_DATA and frame.seq == expected - 1:
-                self.send(FRAME_DATA_ACK, frame.seq, struct.pack("<HHB", xid, expected, FRAME_OK))
+        if tail_wait:
+            end = time.monotonic() + 3.0 * t_ack
+            while time.monotonic() < end:
+                try:
+                    frame = wait_frame(self.ser, self.parser, min(0.05, max(0.01, end - time.monotonic())))
+                except FrameTimeout:
+                    continue
+                if frame.type == FRAME_DATA and frame.seq == expected - 1:
+                    self.send(FRAME_DATA_ACK, frame.seq, struct.pack("<HHB", xid, expected, FRAME_OK))
         return bytes(data), stats
 
-    def fetch_retry(self, req_type, begin_type, container, timeout, stats=None, retries=2, debug=False, payload=b""):
+    def fetch_retry(self, req_type, begin_type, container, timeout, stats=None, retries=2, debug=False, payload=b"", tail_wait=True):
         for attempt in range(retries + 1):
             try:
-                return self.fetch(req_type, begin_type, container, timeout, stats, payload)
+                return self.fetch(req_type, begin_type, container, timeout, stats, payload, tail_wait=tail_wait)
             except TransferStall as e:
                 if attempt == retries:
                     raise
