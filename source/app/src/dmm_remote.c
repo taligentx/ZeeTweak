@@ -25,6 +25,7 @@
 #define SETTINGS_DMM_FULL (((const volatile uint8_t *)global_settings)[SETTINGS_DMM_FULL_OFF])
 #define SETTINGS_DMM_MODE_OFF 0x12Eu
 #define SETTINGS_DMM_MODE (((const volatile uint8_t *)global_settings)[SETTINGS_DMM_MODE_OFF])
+#define SETTINGS_USB_CONFLICT_OFF 0x133u
 #define DMM_SNAPSHOT_RETRIES 4u
 #define N_MARK 0u                    /* (RS232 3, see Z3) Auto 2, DC 1, AC 0 */
 #define N_UNIT1 9u                   /* Diode 3, k 2, n 1, u 0 */
@@ -223,6 +224,9 @@ static void relay_use_fs9922_baud(void) {
 void dmm_remote_baud_poll(void)
 {
     uint32_t rate = relay_baud_saved;
+
+    /* Allow scope mini-DMM window while USB is connected (replaces usb_dmm_message_mod). */
+    global_settings[SETTINGS_USB_CONFLICT_OFF] = 0u;
 
     if (rate == 0u || rate == RELAY_BAUD_HELD || SETTINGS_DMM_MODE != 0u) {
         return;
