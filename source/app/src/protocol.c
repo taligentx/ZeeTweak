@@ -1,5 +1,6 @@
 #include "protocol.h"
 #include "dmm_remote.h"
+#include "envelope.h"
 #include "frame.h"
 #include "flash_backup.h"
 #include "fpga_dump.h"
@@ -10,10 +11,12 @@
 #define CONTAINER_ZWSHOT 1u
 #define CONTAINER_ZWDUMP 2u
 #define CONTAINER_ZWFLSH 3u
-#define PROTOCOL_CAP_BASE  0x0Fu /* bits 0-3: base protocol */
-#define PROTOCOL_CAP_DMM   0x20u /* bit 5: framed DMM reading */
-#define PROTOCOL_CAP_FLASH 0x80u /* bit 7: persistent flash reads */
-#define PROTOCOL_CAPS      (PROTOCOL_CAP_BASE | PROTOCOL_CAP_DMM | PROTOCOL_CAP_FLASH)
+#define CONTAINER_ZWENV  4u
+#define PROTOCOL_CAP_BASE     0x0Fu /* bits 0-3: base protocol */
+#define PROTOCOL_CAP_ENVELOPE 0x10u /* bit 4: fast live envelope */
+#define PROTOCOL_CAP_DMM      0x20u /* bit 5: framed DMM reading */
+#define PROTOCOL_CAP_FLASH    0x80u /* bit 7: persistent flash reads */
+#define PROTOCOL_CAPS         (PROTOCOL_CAP_BASE | PROTOCOL_CAP_ENVELOPE | PROTOCOL_CAP_DMM | PROTOCOL_CAP_FLASH)
 #define PROTOCOL_ACK_MIN_MS    500u
 #define PROTOCOL_ACK_MARGIN_MS 100u
 #define PROTOCOL_RETRIES       3u
@@ -44,6 +47,11 @@ static const container_ops persist_ops = {
     FRAME_PERSIST_BEGIN, CONTAINER_ZWFLSH,
     flash_backup_prepare, flash_backup_total, flash_backup_start,
     flash_backup_read
+};
+
+static const container_ops env_ops = {
+    FRAME_ENVELOPE_BEGIN, CONTAINER_ZWENV,
+    envelope_prepare, envelope_total, envelope_start, envelope_read
 };
 
 typedef enum {
@@ -425,6 +433,14 @@ static void handle_request(const frame_view *f) {
         } else {
             run_transfer(&dump_ops, f->seq, FRAME_DUMP);
         }
+        break;
+
+    case FRAME_ENVELOPE:
+        if (f->len != 0u || f->seq == 0u) {
+            send_error(FRAME_BAD_PARAM, f->type, f->seq, f->seq);
+            break;
+        }
+        run_transfer(&env_ops, f->seq, FRAME_ENVELOPE);
         break;
 
     case FRAME_DMM_READ:

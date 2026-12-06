@@ -1347,6 +1347,7 @@ def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
 DEFAULT_OUTPUT = "Zeeweii_Screenshot"
 LCD_SCREENSHOT_PREFIX = "Zeeweii_LCD_Screenshot"
 FPGA_CAPTURE_PREFIX = "Zeeweii_Waveform"
+ENVELOPE_PREFIX = "Zeeweii_Envelope"
 PUSH_BUFFER_PREFIX = "Zeeweii_Buffer"
 
 
@@ -1442,6 +1443,7 @@ FRAME_HELLO = 0x01
 FRAME_SET_BAUD = 0x02
 FRAME_LCD_SCREENSHOT = 0x10
 FRAME_FPGA_CAPTURE = 0x11
+FRAME_ENVELOPE = 0x12
 FRAME_DMM_READ = 0x13
 FRAME_DATA_ACK = 0x40
 FRAME_ABORT = 0x41
@@ -1449,6 +1451,7 @@ FRAME_INFO = 0x81
 FRAME_BAUD_STATUS = 0x82
 FRAME_LCD_SHOT_BEGIN = 0x90
 FRAME_FPGA_CAPTURE_BEGIN = 0x91
+FRAME_ENVELOPE_BEGIN = 0x92
 FRAME_DMM_DATA = 0x93
 FRAME_DATA = 0xC0
 FRAME_ERROR = 0xFF
@@ -1459,8 +1462,19 @@ FRAME_CONTAINER_FPGA_CAPTURE = 2
 FRAME_PERSIST = 0x17
 FRAME_PERSIST_BEGIN = 0x97
 FRAME_CONTAINER_FLASH = 3
+FRAME_CONTAINER_ENVELOPE = 4
+CAP_ENVELOPE = 0x10
 CAP_DMM = 0x20
 CAP_FLASH = 0x80
+ENVELOPE_MAGIC = b"ZWENV\0\0\0"
+ENVELOPE_VERSION = 1
+ENVELOPE_HEADER_LEN = 32
+ENVELOPE_COLUMNS = 300
+ENVELOPE_STATE_LEN = FPGA_CAPTURE_STATE_LEN
+ENVELOPE_FLAG_CH2 = 0x1
+ENVELOPE_FLAG_BUSY = 0x2
+ENVELOPE_FLAG_ROLL = 0x4
+ENVELOPE_FLAG_ZOOM = 0x8
 DMM_FS9922_LEN = 14
 DMM_DATA_LEN = 2 + DMM_FS9922_LEN
 DMM_FLAG_VALID = 0x01
@@ -1523,6 +1537,10 @@ class LcdScreenshotError(Exception):
 
 
 class FpgaCaptureError(Exception):
+    pass
+
+
+class EnvelopeError(Exception):
     pass
 
 
@@ -1768,6 +1786,14 @@ class ScopeLink:
 
 
 
+    def envelope(self, timeout=2.0, caps=None, stats=None, debug=False, retries=2):
+        eff_caps = self.caps if caps is None else caps
+        if eff_caps is not None and not (eff_caps & CAP_ENVELOPE):
+            raise RemoteError("fast live envelope unsupported by firmware (caps: 0x%02X)" % eff_caps)
+        return self.fetch_retry(FRAME_ENVELOPE, FRAME_ENVELOPE_BEGIN,
+                                FRAME_CONTAINER_ENVELOPE, timeout, stats=stats,
+                                retries=retries, debug=debug)
+
     def dmm_read(self, timeout=None, caps=None):
         eff_caps = self.caps if caps is None else caps
         if eff_caps is not None and not (eff_caps & CAP_DMM):
@@ -1856,7 +1882,7 @@ class ScopeLink:
                 stats["crc_retries"] += 1
                 self.send(FRAME_DATA_ACK, expected, struct.pack("<HHB", xid, expected, FRAME_CRC_ERROR))
                 continue
-            if frame.type in (FRAME_LCD_SHOT_BEGIN, FRAME_FPGA_CAPTURE_BEGIN) and frame.seq == xid:
+            if frame.type == begin_type and frame.seq == xid:
                 self.send(FRAME_DATA_ACK, xid, struct.pack("<HHB", xid, 0, FRAME_OK))
                 continue
             if frame.type != FRAME_DATA:
@@ -2647,6 +2673,65 @@ def process_push(buffer, args):
 
 def fpga_capture_path(prefix):
     return unique_stem(prefix, ".bin")
+
+
+def parse_envelope(blob):
+    if len(blob) < ENVELOPE_HEADER_LEN:
+        raise EnvelopeError("envelope truncated (%d B)" % len(blob))
+    if blob[:8] != ENVELOPE_MAGIC:
+        raise EnvelopeError("bad envelope magic %r" % (blob[:8],))
+    version, flags, columns, state_len, tick_ms, crc_want = struct.unpack_from("<6I", blob, 8)
+    if version != ENVELOPE_VERSION:
+        raise EnvelopeError("unsupported envelope version %d" % version)
+    if columns != ENVELOPE_COLUMNS or state_len != ENVELOPE_STATE_LEN:
+        raise EnvelopeError("unexpected envelope dimensions (%d cols, %d B state)" % (columns, state_len))
+    has_ch2 = bool(flags & ENVELOPE_FLAG_CH2)
+    trace_len = (4 if has_ch2 else 2) * columns
+    expect_len = ENVELOPE_HEADER_LEN + trace_len + state_len
+    if len(blob) != expect_len:
+        raise EnvelopeError("envelope length %d B, expected %d B" % (len(blob), expect_len))
+    payload = blob[ENVELOPE_HEADER_LEN:]
+    crc_got = zlib.crc32(payload) & 0xFFFFFFFF
+    if crc_got != crc_want:
+        raise EnvelopeError("envelope CRC-32 mismatch (0x%08X != 0x%08X)" % (crc_got, crc_want))
+    ch1_min = payload[0:columns]
+    ch1_max = payload[columns:2 * columns]
+    if has_ch2:
+        ch2_min = payload[2 * columns:3 * columns]
+        ch2_max = payload[3 * columns:4 * columns]
+    else:
+        ch2_min = bytes(columns)
+        ch2_max = bytes(columns)
+    state = payload[trace_len:trace_len + state_len]
+    screenshot_buf = ch1_min + ch1_max + ch2_min + ch2_max + state + bytes(2048 - 4 * columns - state_len)
+    return dict(version=version, flags=flags, columns=columns, tick_ms=tick_ms,
+                ch1_min=ch1_min, ch1_max=ch1_max,
+                ch2_min=ch2_min if has_ch2 else None,
+                ch2_max=ch2_max if has_ch2 else None,
+                state=state, screenshot_buf=screenshot_buf)
+
+
+def envelope_process_buffer(blob, stem, args):
+    env = parse_envelope(blob)
+    process_capture(env["screenshot_buf"], stem, args)
+    return True
+
+
+def envelope_capture_request(link, prefix, args):
+    print("\nRequesting live envelope...")
+    stats = {}
+    try:
+        data, _ = link.envelope(stats=stats, debug=args.debug)
+    except Exception:
+        print(format_transfer_stats(stats))
+        raise
+    if args.debug:
+        print(format_transfer_stats(stats))
+    stem = fpga_capture_path(prefix)
+    path = f"{stem}.bin"
+    with open(path, "wb") as f: f.write(data)
+    print(f"Saved data:       {path}")
+    envelope_process_buffer(data, stem, args)
 
 
 def fpga_capture_request(link, prefix, args):
@@ -3934,6 +4019,12 @@ def main():
                                 base_name = f"{args.output}_{base_name}"
                             if args.datetime: base_name += f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                             lcd_process_screenshot_buffer(buffer, base_name)
+                        elif buffer[:8] == ENVELOPE_MAGIC:
+                            print(f"\nProcessing:       {fname}")
+                            if args.output != DEFAULT_OUTPUT:
+                                base_name = f"{args.output}_{base_name}"
+                            if args.datetime: base_name += f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                            envelope_process_buffer(buffer, base_name, args)
                         elif size == 2048:
                             print(f"\nProcessing:       {fname}")
                             if args.output == DEFAULT_OUTPUT: filename = base_name
@@ -3963,6 +4054,9 @@ def main():
                          else EXIT_FAIL)
             if buffer[:8] == LCD_SCREENSHOT_MAGIC:
                 lcd_process_screenshot_buffer(buffer, base_name)
+                sys.exit(EXIT_OK)
+            if buffer[:8] == ENVELOPE_MAGIC:
+                envelope_process_buffer(buffer, base_name, args)
                 sys.exit(EXIT_OK)
             if not (2034 <= size <= 2048):
                 print(f"Error: Invalid file size ({size} bytes, expected 2048).")
@@ -4056,9 +4150,10 @@ def main():
                 continue
             baud_text = baud_label(active_baud)
             print(f"\nZeeweii DSO3D12 connected. ({baud_text} baud)")
-            print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, 'd' for a DMM reading, or open a saved screenshot to download ('q' to quit):")
+            print("Press 'c' for live waveform, 'e' for fast envelope, 'l' for LCD screenshot, 'd' for DMM reading, or open a saved screenshot ('q' to quit):")
             lcd_screenshot_pending = False
             fpga_capture_pending = False
+            envelope_pending = False
             dmm_read_pending = False
             push_buf = bytearray()
             push_last_rx = time.monotonic()
@@ -4073,6 +4168,8 @@ def main():
                                     raise KeyboardInterrupt
                                 elif key.lower() == "c":
                                     fpga_capture_pending = True
+                                elif key.lower() == "e":
+                                    envelope_pending = True
                                 elif key.lower() == "l":
                                     lcd_screenshot_pending = True
                                 elif key.lower() == "d":
@@ -4080,7 +4177,7 @@ def main():
                                 elif key.lower() == "q":
                                     raise KeyboardInterrupt
                                 else:
-                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, 'd' for a DMM reading, or open a saved screenshot to download ('q' to quit):")
+                                    print("Press 'c' for live waveform, 'e' for fast envelope, 'l' for LCD screenshot, 'd' for DMM reading, or open a saved screenshot ('q' to quit):")
                         else:
                             try:
                                 ready, _, _ = select.select([sys.stdin], [], [], 0)
@@ -4101,12 +4198,14 @@ def main():
                                     raise KeyboardInterrupt
                                 elif cmd in ("c", "capture", "waveform"):
                                     fpga_capture_pending = True
+                                elif cmd in ("e", "env", "envelope"):
+                                    envelope_pending = True
                                 elif cmd in ("l", "lcd", "screenshot"):
                                     lcd_screenshot_pending = True
                                 elif cmd in ("d", "dmm"):
                                     dmm_read_pending = True
                                 else:
-                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, 'd' for a DMM reading, or open a saved screenshot to download ('q' to quit):")
+                                    print("Press 'c' for live waveform, 'e' for fast envelope, 'l' for LCD screenshot, 'd' for DMM reading, or open a saved screenshot ('q' to quit):")
                     if ser.in_waiting:
                         chunk = ser.read(ser.in_waiting)
                         if chunk:
@@ -4149,6 +4248,15 @@ def main():
                             print(f"Screenshot failed: {e}")
                         except Exception as e:
                             print(f"Screenshot failed: {e}")
+                    if envelope_pending and line_idle:
+                        envelope_pending = False
+                        prefix = output_prefix(args, ENVELOPE_PREFIX)
+                        try: envelope_capture_request(link, prefix, args)
+                        except serial_exceptions: raise
+                        except (LinkError, FrameTimeout, ScopeError, EnvelopeError) as e:
+                            print(f"Envelope capture failed: {e}")
+                        except Exception as e:
+                            print(f"Envelope capture failed: {e}")
                     if fpga_capture_pending and line_idle:
                         fpga_capture_pending = False
                         prefix = output_prefix(args, FPGA_CAPTURE_PREFIX)
