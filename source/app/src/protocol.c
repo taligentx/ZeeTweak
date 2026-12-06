@@ -171,6 +171,8 @@ static void protocol_parse(frame_handler handler) {
         case FRAME_PARSE_FRAME:
             rx_valid_seen = 1u;
             handler(&view);
+            if (current_ack == 0 || current_ack->result != ACK_NONE)
+                return;
             break;
         case FRAME_PARSE_BAD_VERSION:
             rx_valid_seen = 1u;
@@ -265,7 +267,6 @@ static ack_result transfer_wait(ack_ctx *ctx) {
             break;
         }
         serial_wdt_feed();
-        HAL_Delay(1u);
     }
     current_ack = 0;
     return ctx->result;
