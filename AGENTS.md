@@ -29,7 +29,7 @@ Every build automatically runs two verification gates — both must pass before 
 - **Never touch `secboot` or persistent flash:** `secboot` (`0x08002000`/`0x08002400`) must stay bit-for-bit stock, and the app payload (`0x08010400+`) must end strictly below `0x08096000` (persistent UUID, calibration, settings, saved screenshots).
 - **Resource budget:** ~75 KB free Flash (`0x08083448..0x08096000`) and ~74 KB free SRAM.
 - **Bare-metal superloop (no RTOS):** Keep handlers non-blocking or call `serial_wdt_feed()` in long loops; do not starve LCD refresh, keypad polling, or acquisition updates. In `protocol_parse()`, stop immediately once an ACK completes (`current_ack->result != ACK_NONE`) or after handling one request (`current_ack == 0`) so back-to-back host requests are not swallowed as `FRAME_BUSY` and the superloop always gets a turn.
-- **Protocol backward compatibility:** Preserve existing `0xA5 0x5A` framing (`source/app/inc/frame.h`), existing command IDs (`0x01`, `0x02`, `0x10`, `0x11`, `0x12`, `0x13`, `0x17`, `0x40`, `0x41`), and advertise new capabilities via `PROTOCOL_CAPS` (`source/app/src/protocol.c`).
+- **Protocol backward compatibility:** Preserve existing `0xA5 0x5A` framing (`source/app/inc/frame.h`), existing command IDs (`0x01`, `0x02`, `0x10`, `0x11`, `0x12`, `0x13`, `0x14`, `0x17`, `0x40`, `0x41`), and advertise new capabilities via `PROTOCOL_CAPS` (`source/app/src/protocol.c`).
 - **Never flash, erase, or reboot connected hardware** without explicit user consent for that run.
 - **Never commit firmware images** (`*.fls`, `*.img`) or build artifacts.
 
@@ -40,7 +40,7 @@ Every build automatically runs two verification gates — both must pass before 
 
 ## Codebase Layout
 
-- `source/app/src/`, `source/app/inc/` — Custom C firmware: entry hooks (`app_init.c`, `app_mainloop.c`), framed USB protocol (`protocol.c`, `frame.c`, `serial.c`, `container.c`), FPGA dump (`fpga_dump.c`, `dump_codec.c`), fast 300-col live envelope (`envelope.c`), LCD screenshot (`screenshot.c`), FS9922 DMM relay & framed snapshot (`dmm_remote.c`), persistent flash backup (`flash_backup.c`), and stock symbol declarations (`zw_api.h`).
+- `source/app/src/`, `source/app/inc/` — Custom C firmware: entry hooks (`app_init.c`, `app_mainloop.c`), framed USB protocol (`protocol.c`, `frame.c`, `serial.c`, `container.c`), FPGA dump (`fpga_dump.c`, `dump_codec.c`), fast 300-col live envelope (`envelope.c`), LCD screenshot (`screenshot.c`), FS9922 DMM relay & framed snapshot (`dmm_remote.c`), live arbitrary waveform upload (`gen_wave.c`), persistent flash backup (`flash_backup.c`), and stock symbol declarations (`zw_api.h`).
 - `source/gen/` — Vendor disassembly & hook generator (`generate_vendor_source.py` defines `HOOKS` and `VECTOR_ALIASES`), mapped stock function catalog (`inventory.csv`), RAM/MMIO globals (`named_data_symbols.csv`), and Ghidra range maps (`config/`).
 - `source/tools/W806/` — Build config (`.config`, `conf.mk`, `rules.mk`), image packager (`wm_tool.c`), and verification scripts (`verify_image.py`, `verify_identity.py`).
 - `mods/` — Binary UI/behavior patches applied separately via FLSTweak on top of a built `.fls` to produce full release images.

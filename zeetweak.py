@@ -1446,6 +1446,7 @@ FRAME_LCD_SCREENSHOT = 0x10
 FRAME_FPGA_CAPTURE = 0x11
 FRAME_ENVELOPE = 0x12
 FRAME_DMM_READ = 0x13
+FRAME_SET_GEN_WAVE = 0x14
 FRAME_DATA_ACK = 0x40
 FRAME_ABORT = 0x41
 FRAME_INFO = 0x81
@@ -1454,6 +1455,7 @@ FRAME_LCD_SHOT_BEGIN = 0x90
 FRAME_FPGA_CAPTURE_BEGIN = 0x91
 FRAME_ENVELOPE_BEGIN = 0x92
 FRAME_DMM_DATA = 0x93
+FRAME_GEN_WAVE_STATUS = 0x94
 FRAME_DATA = 0xC0
 FRAME_ERROR = 0xFF
 FRAME_MAX_CONTROL = 64
@@ -1466,6 +1468,7 @@ FRAME_CONTAINER_FLASH = 3
 FRAME_CONTAINER_ENVELOPE = 4
 CAP_ENVELOPE = 0x10
 CAP_DMM = 0x20
+CAP_GEN_WAVE = 0x40
 CAP_FLASH = 0x80
 ENVELOPE_MAGIC = b"ZWENV\0\0\0"
 ENVELOPE_VERSION = 1
@@ -1481,6 +1484,16 @@ DMM_DATA_LEN = 2 + DMM_FS9922_LEN
 DMM_FLAG_VALID = 0x01
 DMM_FLAG_ENABLED = 0x02
 DMM_FLAG_FULLSCREEN = 0x04
+GEN_WAVE_LEN = 256
+GEN_WAVE_CHUNK_LEN = 16
+GEN_WAVE_STATUS_LEN = 8
+GEN_WAVE_FLAG_COMMIT = 0x01
+GEN_WAVE_FLAG_ENABLE = 0x02
+GEN_WAVE_FLAG_RAW = 0x04
+GEN_WAVE_FLAG_RESTORE = 0x08
+GEN_WAVE_FLAG_DISABLE = 0x10
+GEN_STATUS_ENABLED = 0x01
+GEN_STATUS_CUSTOM = 0x02
 
 PERSIST_MAGIC = b"ZWFLSH\0\0"
 PERSIST_VERSION = 1
@@ -1810,6 +1823,64 @@ class ScopeLink:
         flags, mode_index = struct.unpack_from("<BB", frame.payload, 0)
         packet = frame.payload[2:2 + DMM_FS9922_LEN]
         return dict(flags=flags, mode_index=mode_index, packet=packet)
+
+    def gen_wave_cmd(self, offset=0, flags=0, samples=b"", timeout=None, caps=None):
+        eff_caps = self.caps if caps is None else caps
+        if eff_caps is not None and not (eff_caps & CAP_GEN_WAVE):
+            raise RemoteError("live arbitrary waveform upload unsupported by firmware (caps: 0x%02X)" % eff_caps)
+        data = bytes(samples)
+        if not 0 <= offset <= 255 or offset + len(data) > GEN_WAVE_LEN:
+            raise ValueError("invalid gen_wave slice offset=%d len=%d" % (offset, len(data)))
+        timeout = timeout if timeout is not None else wire_timeout(self.baud)
+        payload = struct.pack("<BB", offset, flags) + data
+        _, frame, _ = self.request(FRAME_SET_GEN_WAVE, timeout, payload=payload)
+        if frame.type != FRAME_GEN_WAVE_STATUS or len(frame.payload) < GEN_WAVE_STATUS_LEN:
+            raise LinkError("unexpected reply 0x%02X (%d B) to SET_GEN_WAVE" % (frame.type, len(frame.payload)))
+        status, st_flags, waveform_index, _reserved, freq_tenth_hz = struct.unpack_from("<BBBBI", frame.payload, 0)
+        if status != FRAME_OK:
+            raise ScopeError(status, FRAME_SET_GEN_WAVE)
+        return dict(
+            status=status,
+            flags=st_flags,
+            enabled=bool(st_flags & GEN_STATUS_ENABLED),
+            custom=bool(st_flags & GEN_STATUS_CUSTOM),
+            waveform_index=waveform_index,
+            freq_hz=freq_tenth_hz / 10.0,
+        )
+
+    def set_gen_wave(self, samples=None, enable=False, disable=False, raw=False,
+                     restore=False, timeout=None, caps=None):
+        if restore:
+            flags = GEN_WAVE_FLAG_RESTORE
+            if enable:
+                flags |= GEN_WAVE_FLAG_ENABLE
+            if disable:
+                flags |= GEN_WAVE_FLAG_DISABLE
+            return self.gen_wave_cmd(0, flags, b"", timeout=timeout, caps=caps)
+        if samples is None:
+            flags = 0
+            if enable:
+                flags |= GEN_WAVE_FLAG_ENABLE
+            if disable:
+                flags |= GEN_WAVE_FLAG_DISABLE
+            return self.gen_wave_cmd(0, flags, b"", timeout=timeout, caps=caps)
+        data = bytes(samples)
+        if len(data) != GEN_WAVE_LEN:
+            raise ValueError("arbitrary waveform must be exactly %d bytes, got %d" % (GEN_WAVE_LEN, len(data)))
+        commit_flags = GEN_WAVE_FLAG_COMMIT
+        if enable:
+            commit_flags |= GEN_WAVE_FLAG_ENABLE
+        if disable:
+            commit_flags |= GEN_WAVE_FLAG_DISABLE
+        if raw:
+            commit_flags |= GEN_WAVE_FLAG_RAW
+        res = None
+        for off in range(0, GEN_WAVE_LEN, GEN_WAVE_CHUNK_LEN):
+            chunk = data[off:off + GEN_WAVE_CHUNK_LEN]
+            is_last = (off + len(chunk)) >= GEN_WAVE_LEN
+            res = self.gen_wave_cmd(off, commit_flags if is_last else 0, chunk,
+                                    timeout=timeout, caps=caps)
+        return res
 
     def persist(self, addr=PERSIST_BASE, length=None, timeout=5.0, caps=None,
                 stats=None, debug=False, retries=2):

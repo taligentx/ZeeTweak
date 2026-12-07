@@ -4,6 +4,7 @@
 #include "frame.h"
 #include "flash_backup.h"
 #include "fpga_dump.h"
+#include "gen_wave.h"
 #include "screenshot.h"
 #include "serial.h"
 #include "zw_api.h"
@@ -15,8 +16,9 @@
 #define PROTOCOL_CAP_BASE     0x0Fu /* bits 0-3: base protocol */
 #define PROTOCOL_CAP_ENVELOPE 0x10u /* bit 4: fast live envelope */
 #define PROTOCOL_CAP_DMM      0x20u /* bit 5: framed DMM reading */
+#define PROTOCOL_CAP_GEN_WAVE 0x40u /* bit 6: live arbitrary waveform upload */
 #define PROTOCOL_CAP_FLASH    0x80u /* bit 7: persistent flash reads */
-#define PROTOCOL_CAPS         (PROTOCOL_CAP_BASE | PROTOCOL_CAP_ENVELOPE | PROTOCOL_CAP_DMM | PROTOCOL_CAP_FLASH)
+#define PROTOCOL_CAPS         (PROTOCOL_CAP_BASE | PROTOCOL_CAP_ENVELOPE | PROTOCOL_CAP_DMM | PROTOCOL_CAP_GEN_WAVE | PROTOCOL_CAP_FLASH)
 #define PROTOCOL_ACK_MIN_MS    500u
 #define PROTOCOL_ACK_MARGIN_MS 100u
 #define PROTOCOL_RETRIES       3u
@@ -137,6 +139,13 @@ static void send_dmm_data(uint16_t seq) {
     payload[0] = dmm_remote_snapshot(payload + 2u, &mode);
     payload[1] = mode;
     frame_send(FRAME_DMM_DATA, seq, payload, (uint16_t)sizeof(payload));
+}
+
+static void send_gen_wave_status(uint16_t seq) {
+    uint8_t payload[GEN_WAVE_STATUS_LEN];
+
+    gen_wave_status(payload);
+    frame_send(FRAME_GEN_WAVE_STATUS, seq, payload, (uint16_t)sizeof(payload));
 }
 
 static void send_begin(uint8_t type, uint16_t xid, uint8_t container, uint32_t total) {
@@ -449,6 +458,20 @@ static void handle_request(const frame_view *f) {
             send_error(FRAME_BAD_PARAM, f->type, f->seq, f->seq);
         else
             send_dmm_data(f->seq);
+        break;
+
+    case FRAME_SET_GEN_WAVE:
+        if (f->len < GEN_WAVE_REQ_MIN_LEN) {
+            send_error(FRAME_BAD_PARAM, f->type, f->seq, f->seq);
+            break;
+        }
+        if (gen_wave_apply(f->payload[0], f->payload[1],
+                           f->payload + GEN_WAVE_REQ_MIN_LEN,
+                           (uint16_t)(f->len - GEN_WAVE_REQ_MIN_LEN)) == 0u) {
+            send_error(FRAME_BAD_PARAM, f->type, f->seq, f->seq);
+            break;
+        }
+        send_gen_wave_status(f->seq);
         break;
 
     case FRAME_PERSIST:

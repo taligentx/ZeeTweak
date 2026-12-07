@@ -103,6 +103,7 @@ def test_hello_and_caps(link, info, args):
     check_true((caps & 0x0F) == 0x0F, "missing base caps in 0x%08X" % caps)
     check_true(bool(caps & zt.CAP_DMM), "CAP_DMM (0x20) not advertised in caps 0x%08X" % caps)
     check_true(bool(caps & zt.CAP_ENVELOPE), "CAP_ENVELOPE (0x10) not advertised in caps 0x%08X" % caps)
+    check_true(bool(caps & zt.CAP_GEN_WAVE), "CAP_GEN_WAVE (0x40) not advertised in caps 0x%08X" % caps)
     check_true(bool(caps & zt.CAP_FLASH), "CAP_FLASH (0x80) not advertised in caps 0x%08X" % caps)
     return "baud=%s, caps=0x%02X, max_data=%d" % (zt.baud_label(link.baud), caps, fresh["max_data"])
 
@@ -229,6 +230,31 @@ def test_interleaved_env_and_dmm(link, info, args):
     )
 
 
+def test_gen_wave_query(link, info, args):
+    st = link.set_gen_wave()
+    check_true(st["status"] == zt.FRAME_OK, "unexpected gen_wave status %d" % st["status"])
+    check_true((st["flags"] & ~0x03) == 0, "unexpected gen_wave flags 0x%02X" % st["flags"])
+    check_true(0 <= st["waveform_index"] <= 8, "unexpected waveform_index %d" % st["waveform_index"])
+    return "enabled=%s custom=%s pattern=%d freq=%.1f Hz" % (
+        st["enabled"], st["custom"], st["waveform_index"], st["freq_hz"],
+    )
+
+
+def test_gen_wave_upload_cycle(link, info, args):
+    initial = link.set_gen_wave()
+    ramp = bytes(range(256))
+    t0 = time.monotonic()
+    st_up = link.set_gen_wave(ramp, enable=True)
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    check_true(st_up["enabled"] and st_up["custom"], "expected enabled+custom after upload: %r" % (st_up,))
+    st_off = link.set_gen_wave(disable=True)
+    check_true((not st_off["enabled"]) and st_off["custom"], "expected disabled+custom after disable: %r" % (st_off,))
+    st_rest = link.set_gen_wave(restore=True, enable=initial["enabled"], disable=(not initial["enabled"]))
+    check_true(not st_rest["custom"], "expected custom cleared after restore: %r" % (st_rest,))
+    check_true(st_rest["enabled"] == initial["enabled"], "failed to restore initial enable state")
+    return "256 B uploaded in %.1f ms (16x16 B chunks), disable + restore ok" % dt_ms
+
+
 def test_negative_errors(link, info, args):
     # 0x13 with non-zero payload -> FRAME_BAD_PARAM
     send_raw_expect_error(link, zt.FRAME_DMM_READ, link.next_seq(), b"\x00", zt.FRAME_BAD_PARAM)
@@ -236,9 +262,21 @@ def test_negative_errors(link, info, args):
     send_raw_expect_error(link, zt.FRAME_ENVELOPE, link.next_seq(), b"\x00", zt.FRAME_BAD_PARAM)
     # 0x12 with seq == 0 -> FRAME_BAD_PARAM
     send_raw_expect_error(link, zt.FRAME_ENVELOPE, 0, b"", zt.FRAME_BAD_PARAM)
+    # 0x14 malformed payloads -> FRAME_BAD_PARAM
+    send_raw_expect_error(link, zt.FRAME_SET_GEN_WAVE, link.next_seq(), b"", zt.FRAME_BAD_PARAM)
+    send_raw_expect_error(link, zt.FRAME_SET_GEN_WAVE, link.next_seq(), b"\x00", zt.FRAME_BAD_PARAM)
+    send_raw_expect_error(link, zt.FRAME_SET_GEN_WAVE, link.next_seq(), b"\x00\x80", zt.FRAME_BAD_PARAM)
+    send_raw_expect_error(link, zt.FRAME_SET_GEN_WAVE, link.next_seq(),
+                          bytes([0, zt.GEN_WAVE_FLAG_ENABLE | zt.GEN_WAVE_FLAG_DISABLE]), zt.FRAME_BAD_PARAM)
+    send_raw_expect_error(link, zt.FRAME_SET_GEN_WAVE, link.next_seq(),
+                          bytes([0, zt.GEN_WAVE_FLAG_COMMIT | zt.GEN_WAVE_FLAG_RESTORE]), zt.FRAME_BAD_PARAM)
+    send_raw_expect_error(link, zt.FRAME_SET_GEN_WAVE, link.next_seq(),
+                          bytes([0, zt.GEN_WAVE_FLAG_RESTORE, 128]), zt.FRAME_BAD_PARAM)
+    send_raw_expect_error(link, zt.FRAME_SET_GEN_WAVE, link.next_seq(),
+                          bytes([250, 0]) + bytes(10), zt.FRAME_BAD_PARAM)
     # Confirm link is still healthy after errors
     check_true(link.hello()["version"] == zt.FRAME_VERSION, "link unhealthy after negative tests")
-    return "3 malformed requests cleanly rejected with BAD_PARAM, HELLO healthy"
+    return "10 malformed requests cleanly rejected with BAD_PARAM, HELLO healthy"
 
 
 def test_crosscheck_envelope_vs_dump(link, info, args):
@@ -308,6 +346,11 @@ class MockScopeSerial:
         self._active_blob = b""
         self._active_begin = None
         self._active_container = None
+        self._gen_wave = bytearray(256)
+        self._gen_enabled = True
+        self._gen_custom = False
+        self._gen_pattern = 1
+        self._gen_freq_tenth_hz = 10000
 
     @property
     def in_waiting(self):
@@ -435,7 +478,7 @@ class MockScopeSerial:
                 if len(f.payload) != 0:
                     self._emit_error(zt.FRAME_BAD_PARAM, f.type, f.seq, f.seq)
                 else:
-                    caps = 0x0F | zt.CAP_ENVELOPE | zt.CAP_DMM | zt.CAP_FLASH
+                    caps = 0x0F | zt.CAP_ENVELOPE | zt.CAP_DMM | zt.CAP_GEN_WAVE | zt.CAP_FLASH
                     self._emit(zt.FRAME_INFO, f.seq, struct.pack("<BHHI", 1, 64, 1024, caps))
             elif f.type == zt.FRAME_SET_BAUD:
                 rate = struct.unpack_from("<I", f.payload, 0)[0]
@@ -448,6 +491,48 @@ class MockScopeSerial:
                     flags = zt.DMM_FLAG_VALID | (zt.DMM_FLAG_ENABLED if self._dmm_enabled else 0)
                     pkt = b"+3302 1" + bytes([0x30, 0x01, 0x00, 0x80, 0x00]) + b"\r\n"
                     self._emit(zt.FRAME_DMM_DATA, f.seq, struct.pack("<BB", flags, 4) + pkt)
+            elif f.type == zt.FRAME_SET_GEN_WAVE:
+                if len(f.payload) < 2:
+                    self._emit_error(zt.FRAME_BAD_PARAM, f.type, f.seq, f.seq)
+                else:
+                    off, flags = f.payload[0], f.payload[1]
+                    samples = f.payload[2:]
+                    bad = (
+                        (flags & 0xE0) != 0
+                        or (flags & (zt.GEN_WAVE_FLAG_ENABLE | zt.GEN_WAVE_FLAG_DISABLE))
+                           == (zt.GEN_WAVE_FLAG_ENABLE | zt.GEN_WAVE_FLAG_DISABLE)
+                        or (flags & (zt.GEN_WAVE_FLAG_COMMIT | zt.GEN_WAVE_FLAG_RESTORE))
+                           == (zt.GEN_WAVE_FLAG_COMMIT | zt.GEN_WAVE_FLAG_RESTORE)
+                        or ((flags & zt.GEN_WAVE_FLAG_RESTORE) != 0 and len(samples) != 0)
+                        or (off + len(samples) > 256)
+                    )
+                    if bad:
+                        self._emit_error(zt.FRAME_BAD_PARAM, f.type, f.seq, f.seq)
+                    else:
+                        if samples:
+                            self._gen_wave[off:off + len(samples)] = samples
+                        if flags & zt.GEN_WAVE_FLAG_RESTORE:
+                            self._gen_custom = False
+                            if flags & zt.GEN_WAVE_FLAG_ENABLE:
+                                self._gen_enabled = True
+                            elif flags & zt.GEN_WAVE_FLAG_DISABLE:
+                                self._gen_enabled = False
+                        else:
+                            if flags & zt.GEN_WAVE_FLAG_COMMIT:
+                                self._gen_custom = True
+                            if flags & zt.GEN_WAVE_FLAG_ENABLE:
+                                self._gen_enabled = True
+                            elif flags & zt.GEN_WAVE_FLAG_DISABLE:
+                                self._gen_enabled = False
+                        st_flags = (
+                            (zt.GEN_STATUS_ENABLED if self._gen_enabled else 0)
+                            | (zt.GEN_STATUS_CUSTOM if self._gen_custom else 0)
+                        )
+                        self._emit(
+                            zt.FRAME_GEN_WAVE_STATUS,
+                            f.seq,
+                            struct.pack("<BBBBI", zt.FRAME_OK, st_flags, self._gen_pattern, 0, self._gen_freq_tenth_hz),
+                        )
             elif f.type == zt.FRAME_ENVELOPE:
                 if len(f.payload) != 0 or f.seq == 0:
                     self._emit_error(zt.FRAME_BAD_PARAM, f.type, f.seq, f.seq)
@@ -481,8 +566,11 @@ def run_suite(link, info, args):
         ("envelope_structure", test_envelope_structure),
         ("envelope_fps", test_envelope_fps),
         ("interleaved_env_and_dmm", test_interleaved_env_and_dmm),
+        ("gen_wave_query", test_gen_wave_query),
         ("negative_errors", test_negative_errors),
     ]
+    if args.self_test or args.test_gen_wave:
+        tests.append(("gen_wave_upload_cycle", test_gen_wave_upload_cycle))
     if not args.skip_regressions:
         tests.extend([
             ("crosscheck_envelope_vs_dump", test_crosscheck_envelope_vs_dump),
@@ -515,6 +603,7 @@ def main():
     ap.add_argument("--dmm-count", type=int, default=20, help="Consecutive 0x13 DMM polls (default 20)")
     ap.add_argument("--interleave-count", type=int, default=20, help="Alternating 0x12+0x13 iterations (default 20)")
     ap.add_argument("--require-dmm-enabled", action="store_true", help="Require DMM_FLAG_ENABLED to be set")
+    ap.add_argument("--test-gen-wave", action="store_true", help="Also run active 0x14 SET_GEN_WAVE upload/restore cycle")
     ap.add_argument("--skip-regressions", action="store_true", help="Skip 0x11/0x10/0x17 regression checks")
     ap.add_argument("-v", "--verbose", action="store_true", help="Verbose transfer output")
     args = ap.parse_args()
