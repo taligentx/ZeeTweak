@@ -1473,6 +1473,9 @@ CAP_DMM = 0x20
 CAP_GEN_WAVE = 0x40
 CAP_FLASH = 0x80
 CAP_CONTROL = 0x100
+CAP_WINDOW = 0x200
+DATA_ACK_WINDOW_MAX = 4
+DATA_ACK_WINDOW_DEFAULT = 2
 SCOPE_STATE_LEN = 32
 SCOPE_OP_QUERY = 0x00
 SCOPE_OP_SET_TIMEBASE = 0x01
@@ -1765,12 +1768,13 @@ def scope_error(frame):
 
 
 class ScopeLink:
-    def __init__(self, ser):
+    def __init__(self, ser, ack_window=DATA_ACK_WINDOW_DEFAULT):
         self.ser = ser
         self.parser = FrameParser()
         self.seq = 0
         self.wave_xid = None
         self.caps = None
+        self.ack_window = max(1, min(DATA_ACK_WINDOW_MAX, int(ack_window)))
         self.baud = getattr(ser, "baudrate", None) or SCOPE_BOOT_BAUD
 
     def next_seq(self):
@@ -2110,10 +2114,15 @@ class ScopeLink:
         if not 0 < frame_size <= FRAME_MAX_DATA:
             raise LinkError("bad BEGIN frame size %d" % frame_size)
 
-        self.send(FRAME_DATA_ACK, xid, struct.pack("<HHB", xid, 0, FRAME_OK))
+        window = self.ack_window if (self.caps is not None and (self.caps & CAP_WINDOW)) else 1
+        if window > 1:
+            self.send(FRAME_DATA_ACK, xid, struct.pack("<HHBB", xid, 0, FRAME_OK, window))
+        else:
+            self.send(FRAME_DATA_ACK, xid, struct.pack("<HHB", xid, 0, FRAME_OK))
 
         data = bytearray()
         expected = 0
+        nak_sent_for_seq = None
         t_ack = ack_timeout(self.baud, frame_size)
         while len(data) < total:
             try:
@@ -2124,10 +2133,15 @@ class ScopeLink:
                 raise scope_error(frame)
             if not frame.crc_ok:
                 stats["crc_retries"] += 1
-                self.send(FRAME_DATA_ACK, expected, struct.pack("<HHB", xid, expected, FRAME_CRC_ERROR))
+                if window == 1 or nak_sent_for_seq != expected:
+                    nak_sent_for_seq = expected
+                    self.send(FRAME_DATA_ACK, expected, struct.pack("<HHB", xid, expected, FRAME_CRC_ERROR))
                 continue
             if frame.type == begin_type and frame.seq == xid:
-                self.send(FRAME_DATA_ACK, xid, struct.pack("<HHB", xid, 0, FRAME_OK))
+                if window > 1:
+                    self.send(FRAME_DATA_ACK, xid, struct.pack("<HHBB", xid, 0, FRAME_OK, window))
+                else:
+                    self.send(FRAME_DATA_ACK, xid, struct.pack("<HHB", xid, 0, FRAME_OK))
                 continue
             if frame.type != FRAME_DATA:
                 continue
@@ -2136,13 +2150,16 @@ class ScopeLink:
                     raise LinkError("DATA %d has %d bytes, %d already of %d" % (expected, len(frame.payload), len(data), total))
                 data.extend(frame.payload)
                 expected += 1
+                nak_sent_for_seq = None
                 self.send(FRAME_DATA_ACK, frame.seq, struct.pack("<HHB", xid, expected, FRAME_OK))
             elif frame.seq < expected:
                 stats["duplicates"] += 1
                 self.send(FRAME_DATA_ACK, frame.seq, struct.pack("<HHB", xid, expected, FRAME_OK))
             else:
                 stats["out_of_order"] += 1
-                self.send(FRAME_DATA_ACK, expected, struct.pack("<HHB", xid, expected, FRAME_OUT_OF_ORDER))
+                if window == 1 or nak_sent_for_seq != expected:
+                    nak_sent_for_seq = expected
+                    self.send(FRAME_DATA_ACK, expected, struct.pack("<HHB", xid, expected, FRAME_OUT_OF_ORDER))
 
         stats["frames"] = expected
 
@@ -2234,8 +2251,8 @@ def negotiate_baud(link, target):
     raise LinkError("link lost after retuning; power-cycle the scope or retry")
 
 
-def open_link(ser, target):
-    link = ScopeLink(ser)
+def open_link(ser, target, ack_window=DATA_ACK_WINDOW_DEFAULT):
+    link = ScopeLink(ser, ack_window=ack_window)
     rates = [SCOPE_BOOT_BAUD]
     if target != SCOPE_BOOT_BAUD and target in BAUD_RATES:
         rates.append(target)
@@ -3851,7 +3868,8 @@ def close_quietly(ser):
             pass
 
 
-def open_scope_link(port, baud, hello_tries=None, hello_pause=None):
+def open_scope_link(port, baud, hello_tries=None, hello_pause=None,
+                    ack_window=DATA_ACK_WINDOW_DEFAULT):
     tries = max(1, SCOPE_HELLO_TRIES if hello_tries is None else hello_tries)
     pause = SCOPE_HELLO_PAUSE if hello_pause is None else hello_pause
     ser = None
@@ -3864,7 +3882,7 @@ def open_scope_link(port, baud, hello_tries=None, hello_pause=None):
             else:
                 for attempt in range(tries):
                     try:
-                        link, rate, info = open_link(ser, baud)
+                        link, rate, info = open_link(ser, baud, ack_window=ack_window)
                     except LinkError as e:
                         reason = str(e)
                         if attempt + 1 == tries:
@@ -3884,7 +3902,7 @@ def open_scope_link(port, baud, hello_tries=None, hello_pause=None):
             raise BackupError(BACKUP_NO_PORT, "canceled")
 
 
-def try_scope_link(port, baud):
+def try_scope_link(port, baud, ack_window=DATA_ACK_WINDOW_DEFAULT):
     try:
         ser = open_scope_port(port, quiet=True)
     except serial_exceptions + (LinkError,):
@@ -3892,7 +3910,7 @@ def try_scope_link(port, baud):
     try:
         for attempt in range(SCOPE_HELLO_TRIES):
             try:
-                link, rate, _info = open_link(ser, baud)
+                link, rate, _info = open_link(ser, baud, ack_window=ack_window)
             except (LinkError, FrameTimeout, ScopeError) as e:
                 if attempt + 1 == SCOPE_HELLO_TRIES:
                     raise e
@@ -4797,7 +4815,8 @@ def run_backup(args):
     out_path = backup_path() if args.backup is BACKUP_DEFAULT else args.backup
     addr, length = PERSIST_BASE, PERSIST_LIMIT - PERSIST_BASE
 
-    ser, link, rate, info = open_scope_link(args.source, args.baud)
+    ser, link, rate, info = open_scope_link(args.source, args.baud,
+                                            ack_window=args.ack_window)
     try:
         caps = info["caps"]
         if not (caps & CAP_FLASH):
@@ -4837,12 +4856,23 @@ def window_arg(value):
     return start, count
 
 
+def ack_window_arg(value):
+    try:
+        w = int(value, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError("ack-window must be an integer 1-%d" % DATA_ACK_WINDOW_MAX)
+    if not 1 <= w <= DATA_ACK_WINDOW_MAX:
+        raise argparse.ArgumentTypeError("ack-window must be 1-%d (got %d)" % (DATA_ACK_WINDOW_MAX, w))
+    return w
+
+
 def main():
     parser = argparse.ArgumentParser(description="Waveform/Screenshot Capture + Flashing for Zeeweii scopes")
     parser.add_argument("source", nargs="?", help="Serial port, saved waveform .bin file/directory, .fls firmware to flash")
     parser.add_argument("--port", nargs="?", const=PORT_LIST, default=None, metavar="PORT", help="Scope serial port, leave blank to list valid ports")
     parser.add_argument("--usb", action="store_true", help="Connect directly to CH340 via Windows WinUSB driver (no COM port needed)")
     parser.add_argument("--baud", type=baud_arg, default=None, help="Serial port baud rate 115200-2M (default 1M)")
+    parser.add_argument("--ack-window", type=ack_window_arg, default=DATA_ACK_WINDOW_DEFAULT, metavar="1-4", help="Sliding-window DATA_ACK size 1-4 (default 2; 1 disables pipelining)")
     parser.add_argument("--output", default=DEFAULT_OUTPUT, help="Output filename prefix")
     parser.add_argument("--sidecar", action="store_true", help="Write .txt/.csv data files")
     parser.add_argument("--width", type=int, default=1650, help="Output image width in pixels (default 1650)")
@@ -5104,7 +5134,7 @@ def main():
             while link is None:
                 clear_status()
                 try:
-                    link, active_baud, _ = open_link(ser, args.baud)
+                    link, active_baud, _ = open_link(ser, args.baud, ack_window=args.ack_window)
                     break
                 except serial_exceptions:
                     if ser:

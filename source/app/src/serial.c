@@ -8,6 +8,21 @@
 #define SERIAL_UART_IRQ_MASK 0x1FFu
 
 static uint32_t uart_baud = 115200u;
+static uint8_t rx_ring[256];
+static uint8_t rx_head;
+static uint8_t rx_tail;
+
+static void serial_rx_pump(void) {
+    while ((SERIAL_UART->FIFOS & UART_FIFOS_RFC_Msk) != 0u) {
+        uint8_t b = (uint8_t)SERIAL_UART->RDW;
+        uint8_t next = (uint8_t)(rx_head + 1u);
+
+        if (next != rx_tail) {
+            rx_ring[rx_head] = b;
+            rx_head = next;
+        }
+    }
+}
 
 uint32_t serial_baud(void) {
     return uart_baud;
@@ -65,23 +80,31 @@ void serial_mask_irqs(void) {
 }
 
 uint32_t serial_rx_count(void) {
-    return (SERIAL_UART->FIFOS & UART_FIFOS_RFC_Msk) >> UART_FIFOS_RFC_Pos;
+    serial_rx_pump();
+    return (uint32_t)(uint8_t)(rx_head - rx_tail);
 }
 
 uint8_t serial_getc(void) {
-    return (uint8_t)SERIAL_UART->RDW;
+    serial_rx_pump();
+    if (rx_head == rx_tail)
+        return 0u;
+    return rx_ring[rx_tail++];
 }
 
 void serial_drain(void) {
-    while (serial_rx_count() != 0u)
-        (void)serial_getc();
+    while ((SERIAL_UART->FIFOS & UART_FIFOS_RFC_Msk) != 0u)
+        (void)SERIAL_UART->RDW;
+    rx_head = 0u;
+    rx_tail = 0u;
 }
 
 void serial_putc(uint8_t c) {
     uint32_t start = HAL_GetTick();
 
+    serial_rx_pump();
     while ((SERIAL_UART->FIFOS & UART_FIFOS_TFC_Msk) >=
            SERIAL_TX_FIFO_FULL) {
+        serial_rx_pump();
         if ((uint32_t)(HAL_GetTick() - start) >= SERIAL_TX_TIMEOUT_MS)
             break;
         serial_wdt_feed();

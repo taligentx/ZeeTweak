@@ -20,7 +20,9 @@
 #define PROTOCOL_CAP_GEN_WAVE 0x40u /* bit 6: live arbitrary waveform upload */
 #define PROTOCOL_CAP_FLASH    0x80u /* bit 7: persistent flash reads */
 #define PROTOCOL_CAP_CONTROL  0x100u /* bit 8: remote scope & siggen control */
-#define PROTOCOL_CAPS         (PROTOCOL_CAP_BASE | PROTOCOL_CAP_ENVELOPE | PROTOCOL_CAP_DMM | PROTOCOL_CAP_GEN_WAVE | PROTOCOL_CAP_FLASH | PROTOCOL_CAP_CONTROL)
+#define PROTOCOL_CAP_WINDOW   0x200u /* bit 9: pipelined sliding-window DATA_ACK */
+#define PROTOCOL_CAPS         (PROTOCOL_CAP_BASE | PROTOCOL_CAP_ENVELOPE | PROTOCOL_CAP_DMM | PROTOCOL_CAP_GEN_WAVE | PROTOCOL_CAP_FLASH | PROTOCOL_CAP_CONTROL | PROTOCOL_CAP_WINDOW)
+#define PROTOCOL_MAX_WINDOW   4u
 #define PROTOCOL_ACK_MIN_MS    500u
 #define PROTOCOL_ACK_MARGIN_MS 100u
 #define PROTOCOL_RETRIES       3u
@@ -68,9 +70,11 @@ typedef enum {
 
 typedef struct {
     uint16_t xid;
-    uint16_t expected;
+    uint16_t base;
+    uint16_t next_send;
     uint16_t abort_seq;
     uint8_t begin;
+    uint8_t window;
     ack_result result;
 } ack_ctx;
 
@@ -83,7 +87,8 @@ static uint16_t transfer_xid;
 static uint8_t rx_valid_seen;
 static uint32_t rx_last_tick;
 static ack_ctx *current_ack;
-static uint8_t data_buf[FRAME_MAX_DATA];
+static uint8_t win_buf[PROTOCOL_MAX_WINDOW][FRAME_MAX_DATA];
+static uint16_t win_len[PROTOCOL_MAX_WINDOW];
 
 static void protocol_parse(frame_handler handler);
 static void handle_request(const frame_view *f);
@@ -169,11 +174,12 @@ static void send_begin(uint8_t type, uint16_t xid, uint8_t container, uint32_t t
 }
 
 
-static uint32_t ack_timeout_ms(void) {
+static uint32_t ack_timeout_ms(uint8_t window) {
     uint32_t baud = serial_baud();
     uint32_t frame_ms = ((uint32_t)(FRAME_MAX_DATA + 12u) * 10u * 1000u) /
                         baud;
-    uint32_t timeout = 2u * frame_ms + PROTOCOL_ACK_MARGIN_MS;
+    uint32_t timeout = ((uint32_t)window + 1u) * frame_ms +
+                       PROTOCOL_ACK_MARGIN_MS;
 
     return (timeout < PROTOCOL_ACK_MIN_MS) ? PROTOCOL_ACK_MIN_MS : timeout;
 }
@@ -222,7 +228,7 @@ static void ack_frame(const frame_view *f) {
         uint16_t xid;
         uint16_t next;
 
-        if (f->len != 5u) {
+        if (f->len != 5u && f->len != 6u) {
             send_error(FRAME_BAD_PARAM, f->type, f->seq, f->seq);
             return;
         }
@@ -232,22 +238,49 @@ static void ack_frame(const frame_view *f) {
             return;
 
         if (ctx->begin != 0u) {
-            if (f->payload[4] == FRAME_OK && next == 0u)
+            if (f->payload[4] == FRAME_OK && next == 0u) {
+                uint8_t w = (f->len == 6u) ? f->payload[5] : 1u;
+                if (w == 0u)
+                    w = 1u;
+                else if (w > PROTOCOL_MAX_WINDOW)
+                    w = PROTOCOL_MAX_WINDOW;
+                ctx->window = w;
                 ctx->result = ACK_ADVANCE;
-            else if (f->payload[4] == FRAME_CRC_ERROR ||
-                     f->payload[4] == FRAME_OUT_OF_ORDER)
+            } else if (f->payload[4] == FRAME_CRC_ERROR ||
+                       f->payload[4] == FRAME_OUT_OF_ORDER) {
                 ctx->result = ACK_RETRY;
+            }
+            return;
+        }
+
+        if (ctx->window <= 1u) {
+            if (f->payload[4] == FRAME_OK) {
+                if (next == (uint16_t)(ctx->base + 1u)) {
+                    ctx->base = next;
+                    ctx->result = ACK_ADVANCE;
+                } else if (next <= ctx->base) {
+                    ctx->result = ACK_RETRY;
+                }
+            } else if (f->payload[4] == FRAME_CRC_ERROR ||
+                       f->payload[4] == FRAME_OUT_OF_ORDER) {
+                ctx->result = ACK_RETRY;
+            }
             return;
         }
 
         if (f->payload[4] == FRAME_OK) {
-            if (next == (uint16_t)(ctx->expected + 1u))
+            if (next > ctx->base && next <= ctx->next_send) {
+                ctx->base = next;
                 ctx->result = ACK_ADVANCE;
-            else if (next <= ctx->expected)
-                ctx->result = ACK_RETRY;
+            }
         } else if (f->payload[4] == FRAME_CRC_ERROR ||
                    f->payload[4] == FRAME_OUT_OF_ORDER) {
-            ctx->result = ACK_RETRY;
+            if (next > ctx->base && next <= ctx->next_send) {
+                ctx->base = next;
+                ctx->result = ACK_ADVANCE;
+            } else if (next == ctx->base) {
+                ctx->result = ACK_RETRY;
+            }
         }
         return;
     }
@@ -271,7 +304,7 @@ static void ack_frame(const frame_view *f) {
 }
 
 static ack_result transfer_wait(ack_ctx *ctx) {
-    uint32_t timeout = ack_timeout_ms();
+    uint32_t timeout = ack_timeout_ms(1u);
     uint32_t start = HAL_GetTick();
 
     current_ack = ctx;
@@ -290,12 +323,43 @@ static ack_result transfer_wait(ack_ctx *ctx) {
     return ctx->result;
 }
 
+static ack_result poll_acks(ack_ctx *ctx, uint8_t *advanced, uint8_t *retry) {
+    *advanced = 0u;
+    *retry = 0u;
+
+    current_ack = ctx;
+    while (serial_rx_count() != 0u) {
+        ctx->result = ACK_NONE;
+        protocol_parse(ack_frame);
+        if (ctx->result == ACK_ABORTED) {
+            current_ack = 0;
+            return ACK_ABORTED;
+        }
+        if (ctx->result == ACK_ADVANCE) {
+            *advanced = 1u;
+            *retry = 0u;
+        } else if (ctx->result == ACK_RETRY) {
+            *retry = 1u;
+        } else {
+            break;
+        }
+    }
+    current_ack = 0;
+    return ACK_NONE;
+}
+
 static void run_transfer(const container_ops *ops, uint16_t xid, uint8_t request_type) {
     ack_ctx ctx;
     uint32_t total;
-    uint32_t offset;
-    uint16_t seq;
+    uint32_t produced_offset;
+    uint16_t total_frames;
+    uint16_t produced;
     uint32_t tries;
+    uint32_t timeout;
+    uint32_t frame_ms;
+    uint32_t base_tick;
+    uint32_t retry_tick;
+    uint8_t retry_guard_active;
 
     transfer_active = 1u;
     transfer_xid = xid;
@@ -304,13 +368,15 @@ static void run_transfer(const container_ops *ops, uint16_t xid, uint8_t request
     total = ops->total();
 
     ctx.xid = xid;
+    ctx.base = 0u;
+    ctx.next_send = 0u;
     ctx.abort_seq = xid;
+    ctx.window = 1u;
     ctx.result = ACK_NONE;
 
     for (tries = 0u; ; tries++) {
         send_begin(ops->begin_type, xid, ops->container, total);
         ctx.begin = 1u;
-        ctx.expected = 0u;
         if (transfer_wait(&ctx) == ACK_ADVANCE)
             break;
         if (ctx.result == ACK_ABORTED) {
@@ -324,37 +390,89 @@ static void run_transfer(const container_ops *ops, uint16_t xid, uint8_t request
     }
 
     ops->start();
-    offset = 0u;
-    seq = 0u;
+    ctx.begin = 0u;
+    ctx.base = 0u;
+    ctx.next_send = 0u;
+    produced = 0u;
+    produced_offset = 0u;
+    total_frames = (total == 0u) ? 1u :
+                   (uint16_t)((total + FRAME_MAX_DATA - 1u) / FRAME_MAX_DATA);
     tries = 0u;
-    for (;;) {
-        uint32_t len = total - offset;
+    timeout = ack_timeout_ms(ctx.window);
+    frame_ms = ((uint32_t)(FRAME_MAX_DATA + 12u) * 10u * 1000u) / serial_baud();
+    if (frame_ms == 0u)
+        frame_ms = 1u;
+    base_tick = HAL_GetTick();
+    retry_tick = 0u;
+    retry_guard_active = 0u;
 
-        if (len > FRAME_MAX_DATA)
-            len = FRAME_MAX_DATA;
-        if (tries == 0u)
-            ops->read(data_buf, len);
-        frame_send(FRAME_DATA, seq, data_buf, (uint16_t)len);
+    while (ctx.base < total_frames) {
+        uint8_t advanced;
+        uint8_t retry;
 
-        ctx.begin = 0u;
-        ctx.expected = seq;
-        if (transfer_wait(&ctx) == ACK_ADVANCE) {
-            offset += len;
-            seq++;
-            if (offset >= total)
-                break;
-            tries = 0u;
-            continue;
-        }
-        if (ctx.result == ACK_ABORTED) {
+        if (poll_acks(&ctx, &advanced, &retry) == ACK_ABORTED) {
             send_error(FRAME_ABORTED, FRAME_ABORT, ctx.abort_seq, xid);
             goto done;
         }
-        if (tries >= PROTOCOL_RETRIES) {
-            send_error(FRAME_TIMEOUT, request_type, xid, xid);
-            goto done;
+        if (advanced != 0u) {
+            if (ctx.next_send < ctx.base)
+                ctx.next_send = ctx.base;
+            tries = 0u;
+            retry_guard_active = 0u;
+            base_tick = HAL_GetTick();
+            if (ctx.base >= total_frames)
+                break;
         }
-        tries++;
+        if (retry != 0u) {
+            if (ctx.window > 1u && retry_guard_active != 0u &&
+                (uint32_t)(HAL_GetTick() - retry_tick) < frame_ms) {
+                /* Ignore duplicate in-flight NAK from the same corrupted window. */
+            } else if (tries >= PROTOCOL_RETRIES) {
+                send_error(FRAME_TIMEOUT, request_type, xid, xid);
+                goto done;
+            } else {
+                tries++;
+                ctx.next_send = ctx.base;
+                base_tick = HAL_GetTick();
+                retry_tick = base_tick;
+                retry_guard_active = 1u;
+            }
+        }
+
+        if ((uint16_t)(ctx.next_send - ctx.base) < ctx.window &&
+            ctx.next_send < total_frames) {
+            uint16_t slot = (uint16_t)(ctx.next_send & (PROTOCOL_MAX_WINDOW - 1u));
+
+            if (ctx.next_send == ctx.base)
+                base_tick = HAL_GetTick();
+            if (ctx.next_send == produced) {
+                uint32_t len = total - produced_offset;
+
+                if (len > FRAME_MAX_DATA)
+                    len = FRAME_MAX_DATA;
+                if (len != 0u)
+                    ops->read(win_buf[slot], len);
+                win_len[slot] = (uint16_t)len;
+                produced_offset += len;
+                produced++;
+            }
+            frame_send(FRAME_DATA, ctx.next_send, win_buf[slot], win_len[slot]);
+            ctx.next_send++;
+            continue;
+        }
+
+        serial_wdt_feed();
+        if ((uint32_t)(HAL_GetTick() - base_tick) >= timeout) {
+            if (tries >= PROTOCOL_RETRIES) {
+                send_error(FRAME_TIMEOUT, request_type, xid, xid);
+                goto done;
+            }
+            tries++;
+            ctx.next_send = ctx.base;
+            base_tick = HAL_GetTick();
+            retry_tick = base_tick;
+            retry_guard_active = 1u;
+        }
     }
 
 done:
@@ -412,7 +530,7 @@ static void handle_request(const frame_view *f) {
     }
 
     if (f->type == FRAME_DATA_ACK) {
-        if (f->len != 5u)
+        if (f->len != 5u && f->len != 6u)
             send_error(FRAME_BAD_PARAM, f->type, f->seq, f->seq);
         return;
     }

@@ -106,6 +106,7 @@ def test_hello_and_caps(link, info, args):
     check_true(bool(caps & zt.CAP_GEN_WAVE), "CAP_GEN_WAVE (0x40) not advertised in caps 0x%08X" % caps)
     check_true(bool(caps & zt.CAP_FLASH), "CAP_FLASH (0x80) not advertised in caps 0x%08X" % caps)
     check_true(bool(caps & zt.CAP_CONTROL), "CAP_CONTROL (0x100) not advertised in caps 0x%08X" % caps)
+    check_true(bool(caps & zt.CAP_WINDOW), "CAP_WINDOW (0x200) not advertised in caps 0x%08X" % caps)
     return "baud=%s, caps=0x%03X, max_data=%d" % (zt.baud_label(link.baud), caps, fresh["max_data"])
 
 
@@ -435,6 +436,11 @@ class MockScopeSerial:
         self._active_blob = b""
         self._active_begin = None
         self._active_container = None
+        self._active_window = 1
+        self._active_base = 0
+        self._active_next = 0
+        self._active_total_frames = 0
+        self._corrupt_once_seq = None
         self._gen_wave = bytearray(256)
         self._gen_enabled = True
         self._gen_custom = False
@@ -611,7 +617,25 @@ class MockScopeSerial:
         self._active_blob = blob
         self._active_begin = begin_type
         self._active_container = container
+        self._active_window = 1
+        self._active_base = 0
+        self._active_next = 0
+        self._active_total_frames = 1 if len(blob) == 0 else (len(blob) + 1023) // 1024
         self._emit(begin_type, xid, struct.pack("<BHBHI", zt.FRAME_OK, xid, container, 1024, len(blob)))
+
+    def _emit_data_frame(self, seq):
+        off = seq * 1024
+        chunk = self._active_blob[off:off + 1024]
+        raw = bytearray(zt.frame_pack(zt.FRAME_DATA, seq, chunk))
+        if self._corrupt_once_seq == seq:
+            self._corrupt_once_seq = None
+            raw[-1] ^= 0xFF
+        self._rx.extend(raw)
+
+    def _pump_window(self):
+        while (self._active_next - self._active_base) < self._active_window and self._active_next < self._active_total_frames:
+            self._emit_data_frame(self._active_next)
+            self._active_next += 1
 
     def write(self, data):
         self._parser.feed(data)
@@ -625,7 +649,7 @@ class MockScopeSerial:
                 if len(f.payload) != 0:
                     self._emit_error(zt.FRAME_BAD_PARAM, f.type, f.seq, f.seq)
                 else:
-                    caps = 0x0F | zt.CAP_ENVELOPE | zt.CAP_DMM | zt.CAP_GEN_WAVE | zt.CAP_FLASH | zt.CAP_CONTROL
+                    caps = 0x0F | zt.CAP_ENVELOPE | zt.CAP_DMM | zt.CAP_GEN_WAVE | zt.CAP_FLASH | zt.CAP_CONTROL | zt.CAP_WINDOW
                     self._emit(zt.FRAME_INFO, f.seq, struct.pack("<BHHI", 1, 64, 1024, caps))
             elif f.type == zt.FRAME_SET_BAUD:
                 rate = struct.unpack_from("<I", f.payload, 0)[0]
@@ -699,13 +723,28 @@ class MockScopeSerial:
                 addr, length = struct.unpack_from("<II", f.payload, 0)
                 self._begin_transfer(zt.FRAME_PERSIST_BEGIN, zt.FRAME_CONTAINER_FLASH, f.seq, self._make_persist(addr, length))
             elif f.type == zt.FRAME_DATA_ACK and self._active_xid is not None:
+                if len(f.payload) not in (5, 6):
+                    self._emit_error(zt.FRAME_BAD_PARAM, f.type, f.seq, f.seq)
+                    continue
                 xid, nxt, status = struct.unpack_from("<HHB", f.payload, 0)
-                if xid == self._active_xid and status == zt.FRAME_OK:
-                    off = nxt * 1024
-                    if off < len(self._active_blob):
-                        self._emit(zt.FRAME_DATA, nxt, self._active_blob[off:off + 1024])
-                    else:
-                        self._active_xid = None
+                if xid != self._active_xid:
+                    continue
+                if self._active_next == 0 and nxt == 0 and status == zt.FRAME_OK:
+                    w = f.payload[5] if len(f.payload) == 6 else 1
+                    self._active_window = max(1, min(4, w))
+                    self._pump_window()
+                elif status == zt.FRAME_OK:
+                    if self._active_base < nxt <= self._active_next:
+                        self._active_base = nxt
+                        if self._active_base >= self._active_total_frames:
+                            self._active_xid = None
+                        else:
+                            self._pump_window()
+                elif status in (zt.FRAME_CRC_ERROR, zt.FRAME_OUT_OF_ORDER):
+                    if self._active_base < nxt <= self._active_next:
+                        self._active_base = nxt
+                    self._active_next = self._active_base
+                    self._pump_window()
             elif f.type == zt.FRAME_ABORT:
                 self._active_xid = None
                 self._emit_error(zt.FRAME_ABORTED, zt.FRAME_ABORT, f.seq, 0)
@@ -881,6 +920,43 @@ class MockScopeSerial:
         return zt.FRAME_BAD_PARAM
 
 
+def test_sliding_window_and_compat(link, info, args):
+    mock = link.ser
+    mock._corrupt_once_seq = 1
+    stats_win = {}
+    blob_win, _ = link.persist(zt.PERSIST_BASE, 8192, caps=info["caps"], stats=stats_win)
+    check_true(len(blob_win) == zt.PERSIST_HEADER_LEN + 8192, "bad pipelined persist size %d" % len(blob_win))
+    check_true(stats_win["crc_retries"] >= 1, "expected CRC retry during mid-window corruption")
+    check_true(mock._active_window == link.ack_window,
+               "expected mock window %d, got %d" % (link.ack_window, mock._active_window))
+
+    saved_caps = link.caps
+    saved_ack_window = link.ack_window
+    try:
+        link.ack_window = 1
+        stats_disabled = {}
+        blob_dis, _ = link.persist(zt.PERSIST_BASE, 4096, caps=info["caps"], stats=stats_disabled)
+        check_true(len(blob_dis) == zt.PERSIST_HEADER_LEN + 4096, "bad ack_window=1 persist size %d" % len(blob_dis))
+        check_true(mock._active_window == 1, "expected ack_window=1 to force window=1, got %d" % mock._active_window)
+
+        link.ack_window = 2
+        stats_w2 = {}
+        blob_w2, _ = link.persist(zt.PERSIST_BASE, 4096, caps=info["caps"], stats=stats_w2)
+        check_true(len(blob_w2) == zt.PERSIST_HEADER_LEN + 4096, "bad ack_window=2 persist size %d" % len(blob_w2))
+        check_true(mock._active_window == 2, "expected ack_window=2, got %d" % mock._active_window)
+
+        link.ack_window = saved_ack_window
+        link.caps = info["caps"] & ~zt.CAP_WINDOW
+        stats_legacy = {}
+        blob_legacy, _ = link.persist(zt.PERSIST_BASE, 4096, caps=link.caps, stats=stats_legacy)
+        check_true(len(blob_legacy) == zt.PERSIST_HEADER_LEN + 4096, "bad legacy persist size %d" % len(blob_legacy))
+        check_true(mock._active_window == 1, "expected legacy window=1, got %d" % mock._active_window)
+    finally:
+        link.caps = saved_caps
+        link.ack_window = saved_ack_window
+    return "W=%d recovery OK (crc_retries=%d), ack_window=1/2 & legacy W=1 OK" % (saved_ack_window, stats_win["crc_retries"])
+
+
 def run_suite(link, info, args):
     tests = [
         ("hello_and_caps", test_hello_and_caps),
@@ -892,6 +968,8 @@ def run_suite(link, info, args):
         ("scope_ctrl_query", test_scope_ctrl_query),
         ("negative_errors", test_negative_errors),
     ]
+    if args.self_test:
+        tests.append(("sliding_window_and_compat", test_sliding_window_and_compat))
     if args.self_test or args.test_gen_wave:
         tests.append(("gen_wave_upload_cycle", test_gen_wave_upload_cycle))
     if args.self_test or args.test_control:
@@ -924,6 +1002,7 @@ def main():
     src.add_argument("--port", metavar="PORT", help="Connect via serial port (COMx, /dev/ttyUSB0, etc.)")
     src.add_argument("--self-test", action="store_true", help="Run suite against in-memory mock firmware")
     ap.add_argument("--baud", type=zt.baud_arg, default=1500000, help="Target baud rate (default 1.5M)")
+    ap.add_argument("--ack-window", type=zt.ack_window_arg, default=zt.DATA_ACK_WINDOW_DEFAULT, metavar="1-4", help="Sliding-window DATA_ACK size 1-4 (default 2; 1 disables pipelining)")
     ap.add_argument("--env-count", type=int, default=50, help="Consecutive 0x12 envelopes for FPS test (default 50)")
     ap.add_argument("--dmm-count", type=int, default=20, help="Consecutive 0x13 DMM polls (default 20)")
     ap.add_argument("--interleave-count", type=int, default=20, help="Alternating 0x12+0x13 iterations (default 20)")
@@ -940,7 +1019,7 @@ def main():
         for ch2 in (True, False):
             print("\n--- Mock configuration: %s ---" % ("2-CH" if ch2 else "1-CH"))
             ser = MockScopeSerial(ch2=ch2, dmm_enabled=True)
-            link = zt.ScopeLink(ser)
+            link = zt.ScopeLink(ser, ack_window=args.ack_window)
             info = link.hello()
             rc |= run_suite(link, info, args)
         return rc
@@ -949,7 +1028,7 @@ def main():
     print("Connecting to %s (target %s baud)..." % (target, zt.baud_label(args.baud)))
     ser = zt.open_scope_port(target, baud=zt.SCOPE_BOOT_BAUD, timeout=2.0, toggle_lines=False)
     try:
-        link, active_baud, info = zt.open_link(ser, args.baud)
+        link, active_baud, info = zt.open_link(ser, args.baud, ack_window=args.ack_window)
         print("Connected at %s baud (caps=0x%02X)\n" % (zt.baud_label(active_baud), info["caps"]))
         return run_suite(link, info, args)
     finally:
