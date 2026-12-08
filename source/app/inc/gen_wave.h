@@ -22,5 +22,7 @@
 uint8_t gen_wave_apply(uint8_t offset, uint8_t flags,
                        const uint8_t *samples, uint16_t len);
 void gen_wave_status(uint8_t out[GEN_WAVE_STATUS_LEN]);
+uint8_t gen_wave_is_custom(void);
+void gen_wave_clear_custom(void);
 
 #endif

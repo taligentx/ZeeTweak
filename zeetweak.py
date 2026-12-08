@@ -1447,6 +1447,7 @@ FRAME_FPGA_CAPTURE = 0x11
 FRAME_ENVELOPE = 0x12
 FRAME_DMM_READ = 0x13
 FRAME_SET_GEN_WAVE = 0x14
+FRAME_SCOPE_CTRL = 0x15
 FRAME_DATA_ACK = 0x40
 FRAME_ABORT = 0x41
 FRAME_INFO = 0x81
@@ -1456,6 +1457,7 @@ FRAME_FPGA_CAPTURE_BEGIN = 0x91
 FRAME_ENVELOPE_BEGIN = 0x92
 FRAME_DMM_DATA = 0x93
 FRAME_GEN_WAVE_STATUS = 0x94
+FRAME_SCOPE_STATE = 0x95
 FRAME_DATA = 0xC0
 FRAME_ERROR = 0xFF
 FRAME_MAX_CONTROL = 64
@@ -1470,6 +1472,48 @@ CAP_ENVELOPE = 0x10
 CAP_DMM = 0x20
 CAP_GEN_WAVE = 0x40
 CAP_FLASH = 0x80
+CAP_CONTROL = 0x100
+SCOPE_STATE_LEN = 32
+SCOPE_OP_QUERY = 0x00
+SCOPE_OP_SET_TIMEBASE = 0x01
+SCOPE_OP_SET_VDIV = 0x02
+SCOPE_OP_SET_CHANNEL = 0x03
+SCOPE_OP_SET_VERT_OFFSET = 0x04
+SCOPE_OP_SET_TRIGGER = 0x05
+SCOPE_OP_SET_TRIG_LEVEL = 0x06
+SCOPE_OP_SET_RUN_STATE = 0x07
+SCOPE_OP_ACTION = 0x08
+SCOPE_OP_SET_SIGGEN = 0x09
+SCOPE_CH_MASK_ENABLE = 0x01
+SCOPE_CH_MASK_COUPLING = 0x02
+SCOPE_CH_MASK_PROBE = 0x04
+SCOPE_CH_MASK_BW20M = 0x08
+SCOPE_TRIG_MASK_SOURCE = 0x01
+SCOPE_TRIG_MASK_MODE = 0x02
+SCOPE_TRIG_MASK_EDGE = 0x04
+SCOPE_TRIG_MASK_LEVELMODE = 0x08
+SCOPE_TRIG_LVL_PIXELS = 0x00
+SCOPE_TRIG_LVL_UV = 0x01
+SCOPE_ACT_AUTO = 0x01
+SCOPE_ACT_CENTER_CH1 = 0x02
+SCOPE_ACT_CENTER_CH2 = 0x03
+SCOPE_ACT_TRIG_50PCT = 0x04
+SCOPE_SG_MASK_ENABLE = 0x01
+SCOPE_SG_MASK_PATTERN = 0x02
+SCOPE_SG_MASK_DUTY = 0x04
+SCOPE_SG_MASK_FREQ = 0x08
+SCOPE_ST_FLAG_CH2 = 0x01
+SCOPE_ST_FLAG_TRIG_MANUAL = 0x02
+SCOPE_ST_FLAG_ROLL = 0x04
+SCOPE_ST_FLAG_ZOOM = 0x08
+SCOPE_ST_FLAG_MENU_OPEN = 0x10
+SCOPE_ST_FLAG_CH1_BW20M = 0x20
+SCOPE_ST_FLAG_CH2_BW20M = 0x40
+SCOPE_ST_FLAG_SIGGEN_EN = 0x80
+SCOPE_ST_TRIG_SRC_CH2 = 0x01
+SCOPE_ST_TRIG_MODE_NORM = 0x02
+SCOPE_ST_TRIG_EDGE_FALL = 0x04
+SCOPE_ST_SIGGEN_CUSTOM = 0x08
 ENVELOPE_MAGIC = b"ZWENV\0\0\0"
 ENVELOPE_VERSION = 1
 ENVELOPE_HEADER_LEN = 32
@@ -1881,6 +1925,130 @@ class ScopeLink:
             res = self.gen_wave_cmd(off, commit_flags if is_last else 0, chunk,
                                     timeout=timeout, caps=caps)
         return res
+
+    def scope_ctrl(self, payload=b"\x00", timeout=None, caps=None):
+        eff_caps = self.caps if caps is None else caps
+        if eff_caps is not None and not (eff_caps & CAP_CONTROL):
+            raise RemoteError("remote scope control unsupported by firmware (caps: 0x%03X)" % eff_caps)
+        timeout = timeout if timeout is not None else wire_timeout(self.baud)
+        _, frame, _ = self.request(FRAME_SCOPE_CTRL, timeout, payload=bytes(payload))
+        if frame.type != FRAME_SCOPE_STATE or len(frame.payload) < SCOPE_STATE_LEN:
+            raise LinkError("unexpected reply 0x%02X (%d B) to SCOPE_CTRL" % (frame.type, len(frame.payload)))
+        (
+            status, system_state, run_state, flags, tb_idx,
+            ch1_vdiv, ch1_mode, ch2_vdiv, ch2_mode,
+            trig_flags, trig_adc, sg_pattern,
+            ch1_voff, ch2_voff, trig_px, sg_duty_pm,
+            sg_freq10, trig_off_uv, _reserved,
+        ) = struct.unpack_from("<12B3hHIiI", frame.payload, 0)
+        if status != FRAME_OK:
+            raise ScopeError(status, FRAME_SCOPE_CTRL)
+        return dict(
+            status=status,
+            system_state=system_state,
+            run_state=run_state,
+            flags=flags,
+            ch2_enabled=bool(flags & SCOPE_ST_FLAG_CH2),
+            trig_manual=bool(flags & SCOPE_ST_FLAG_TRIG_MANUAL),
+            roll=bool(flags & SCOPE_ST_FLAG_ROLL),
+            zoom=bool(flags & SCOPE_ST_FLAG_ZOOM),
+            menu_open=bool(flags & SCOPE_ST_FLAG_MENU_OPEN),
+            ch1_bw20m=bool(flags & SCOPE_ST_FLAG_CH1_BW20M),
+            ch2_bw20m=bool(flags & SCOPE_ST_FLAG_CH2_BW20M),
+            siggen_enabled=bool(flags & SCOPE_ST_FLAG_SIGGEN_EN),
+            timebase_index=tb_idx,
+            ch1_vdiv_index=ch1_vdiv,
+            ch1_coupling=ch1_mode & 0x01,
+            ch1_probe=(ch1_mode >> 1) & 0x03,
+            ch1_vert_offset_px=ch1_voff,
+            ch2_vdiv_index=ch2_vdiv,
+            ch2_coupling=ch2_mode & 0x01,
+            ch2_probe=(ch2_mode >> 1) & 0x03,
+            ch2_vert_offset_px=ch2_voff,
+            trig_source=1 if (trig_flags & SCOPE_ST_TRIG_SRC_CH2) else 0,
+            trig_mode=1 if (trig_flags & SCOPE_ST_TRIG_MODE_NORM) else 0,
+            trig_edge=1 if (trig_flags & SCOPE_ST_TRIG_EDGE_FALL) else 0,
+            siggen_custom=bool(trig_flags & SCOPE_ST_SIGGEN_CUSTOM),
+            trig_level_adc=trig_adc,
+            trig_level_px=trig_px,
+            trig_offset_uv=trig_off_uv,
+            siggen_pattern=sg_pattern,
+            siggen_duty_permille=sg_duty_pm,
+            siggen_freq_hz=sg_freq10 / 10.0,
+        )
+
+    def scope_query(self, timeout=None, caps=None):
+        return self.scope_ctrl(bytes([SCOPE_OP_QUERY]), timeout=timeout, caps=caps)
+
+    def scope_set_timebase(self, idx, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BB", SCOPE_OP_SET_TIMEBASE, idx), timeout=timeout, caps=caps)
+
+    def scope_set_vdiv(self, ch, idx, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BBB", SCOPE_OP_SET_VDIV, ch, idx), timeout=timeout, caps=caps)
+
+    def scope_set_channel(self, ch, enable=None, coupling=None, probe=None, bw20m=None, timeout=None, caps=None):
+        mask = 0
+        vals = 0
+        if enable is not None:
+            mask |= SCOPE_CH_MASK_ENABLE
+            if enable:
+                vals |= 0x01
+        if coupling is not None:
+            mask |= SCOPE_CH_MASK_COUPLING
+            if coupling:
+                vals |= 0x02
+        if probe is not None:
+            mask |= SCOPE_CH_MASK_PROBE
+            vals |= (probe & 0x03) << 2
+        if bw20m is not None:
+            mask |= SCOPE_CH_MASK_BW20M
+            if bw20m:
+                vals |= 0x10
+        return self.scope_ctrl(struct.pack("<BBBB", SCOPE_OP_SET_CHANNEL, ch, mask, vals), timeout=timeout, caps=caps)
+
+    def scope_set_vert_offset(self, ch, px, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BBh", SCOPE_OP_SET_VERT_OFFSET, ch, int(px)), timeout=timeout, caps=caps)
+
+    def scope_set_trigger(self, source=None, mode=None, edge=None, level_manual=None, timeout=None, caps=None):
+        mask = 0
+        src = 0 if source is None else int(source)
+        md = 0 if mode is None else int(mode)
+        ed = 0 if edge is None else int(edge)
+        lm = 0 if level_manual is None else (1 if level_manual else 0)
+        if source is not None:
+            mask |= SCOPE_TRIG_MASK_SOURCE
+        if mode is not None:
+            mask |= SCOPE_TRIG_MASK_MODE
+        if edge is not None:
+            mask |= SCOPE_TRIG_MASK_EDGE
+        if level_manual is not None:
+            mask |= SCOPE_TRIG_MASK_LEVELMODE
+        return self.scope_ctrl(struct.pack("<6B", SCOPE_OP_SET_TRIGGER, mask, src, md, ed, lm), timeout=timeout, caps=caps)
+
+    def scope_set_trig_level(self, val, mode=SCOPE_TRIG_LVL_PIXELS, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BBi", SCOPE_OP_SET_TRIG_LEVEL, mode, int(val)), timeout=timeout, caps=caps)
+
+    def scope_set_run_state(self, state, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BB", SCOPE_OP_SET_RUN_STATE, int(state)), timeout=timeout, caps=caps)
+
+    def scope_action(self, action, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BB", SCOPE_OP_ACTION, int(action)), timeout=timeout, caps=caps)
+
+    def scope_set_siggen(self, enable=None, pattern=None, duty_permille=None, freq_tenth_hz=None, timeout=None, caps=None):
+        mask = 0
+        en = 0 if enable is None else (1 if enable else 0)
+        pat = 0 if pattern is None else int(pattern)
+        duty = 500 if duty_permille is None else int(duty_permille)
+        freq = 10000 if freq_tenth_hz is None else int(freq_tenth_hz)
+        if enable is not None:
+            mask |= SCOPE_SG_MASK_ENABLE
+        if pattern is not None:
+            mask |= SCOPE_SG_MASK_PATTERN
+        if duty_permille is not None:
+            mask |= SCOPE_SG_MASK_DUTY
+        if freq_tenth_hz is not None:
+            mask |= SCOPE_SG_MASK_FREQ
+        return self.scope_ctrl(struct.pack("<BBBBHI", SCOPE_OP_SET_SIGGEN, mask, en, pat, duty, freq), timeout=timeout, caps=caps)
 
     def persist(self, addr=PERSIST_BASE, length=None, timeout=5.0, caps=None,
                 stats=None, debug=False, retries=2):

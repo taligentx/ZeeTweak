@@ -21,6 +21,7 @@ enum {
     FRAME_ENVELOPE    = 0x12,
     FRAME_DMM_READ    = 0x13,
     FRAME_SET_GEN_WAVE = 0x14,
+    FRAME_SCOPE_CTRL  = 0x15,
     FRAME_PERSIST     = 0x17,
     FRAME_DATA_ACK    = 0x40,
     FRAME_ABORT       = 0x41,
@@ -32,6 +33,7 @@ enum {
     FRAME_ENVELOPE_BEGIN = 0x92,
     FRAME_DMM_DATA    = 0x93,
     FRAME_GEN_WAVE_STATUS = 0x94,
+    FRAME_SCOPE_STATE = 0x95,
     FRAME_PERSIST_BEGIN = 0x97,
     FRAME_DATA        = 0xC0,
     FRAME_ERROR       = 0xFF

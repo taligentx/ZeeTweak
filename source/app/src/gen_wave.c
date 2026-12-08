@@ -126,3 +126,11 @@ void gen_wave_status(uint8_t out[GEN_WAVE_STATUS_LEN]) {
     out[3] = 0u;
     put_le32(out + 4u, gs_get_le32(GEN_GS_FREQ));
 }
+
+uint8_t gen_wave_is_custom(void) {
+    return wave_custom_active;
+}
+
+void gen_wave_clear_custom(void) {
+    wave_custom_active = 0u;
+}

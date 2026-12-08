@@ -5,6 +5,7 @@
 #include "flash_backup.h"
 #include "fpga_dump.h"
 #include "gen_wave.h"
+#include "scope_ctrl.h"
 #include "screenshot.h"
 #include "serial.h"
 #include "zw_api.h"
@@ -18,7 +19,8 @@
 #define PROTOCOL_CAP_DMM      0x20u /* bit 5: framed DMM reading */
 #define PROTOCOL_CAP_GEN_WAVE 0x40u /* bit 6: live arbitrary waveform upload */
 #define PROTOCOL_CAP_FLASH    0x80u /* bit 7: persistent flash reads */
-#define PROTOCOL_CAPS         (PROTOCOL_CAP_BASE | PROTOCOL_CAP_ENVELOPE | PROTOCOL_CAP_DMM | PROTOCOL_CAP_GEN_WAVE | PROTOCOL_CAP_FLASH)
+#define PROTOCOL_CAP_CONTROL  0x100u /* bit 8: remote scope & siggen control */
+#define PROTOCOL_CAPS         (PROTOCOL_CAP_BASE | PROTOCOL_CAP_ENVELOPE | PROTOCOL_CAP_DMM | PROTOCOL_CAP_GEN_WAVE | PROTOCOL_CAP_FLASH | PROTOCOL_CAP_CONTROL)
 #define PROTOCOL_ACK_MIN_MS    500u
 #define PROTOCOL_ACK_MARGIN_MS 100u
 #define PROTOCOL_RETRIES       3u
@@ -146,6 +148,13 @@ static void send_gen_wave_status(uint16_t seq) {
 
     gen_wave_status(payload);
     frame_send(FRAME_GEN_WAVE_STATUS, seq, payload, (uint16_t)sizeof(payload));
+}
+
+static void send_scope_state(uint16_t seq) {
+    uint8_t payload[SCOPE_STATE_LEN];
+
+    scope_ctrl_snapshot(payload);
+    frame_send(FRAME_SCOPE_STATE, seq, payload, (uint16_t)sizeof(payload));
 }
 
 static void send_begin(uint8_t type, uint16_t xid, uint8_t container, uint32_t total) {
@@ -473,6 +482,16 @@ static void handle_request(const frame_view *f) {
         }
         send_gen_wave_status(f->seq);
         break;
+
+    case FRAME_SCOPE_CTRL: {
+        uint8_t rc = scope_ctrl_apply(f->payload, f->len);
+        if (rc != FRAME_OK) {
+            send_error(rc, f->type, f->seq, f->seq);
+            break;
+        }
+        send_scope_state(f->seq);
+        break;
+    }
 
     case FRAME_PERSIST:
         if (f->len != FRAME_PERSIST_REQ_LEN || f->seq == 0u) {
