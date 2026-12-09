@@ -1,0 +1,22 @@
+# Force LF for repo text files across Windows, WSL, and Linux so cross-platform
+# git status stays clean and SHA-256 checks (source/gen/config/ghidra_map_meta.json)
+# always pass regardless of local core.autocrlf.
+* text=auto eol=lf
+
+# Keep upstream vendor SDK / CSV files verbatim (they contain CRLF/mixed endings
+# upstream) so git status stays clean and upstream merges stay conflict-free.
+source/gen/inventory.csv -text
+source/include/wm_regs.h -text
+source/include/driver/* -text
+source/platform/drivers/* -text
+
+# Binary firmware, patches, libraries, images, and Ghidra archives
+*.fls binary
+*.img binary
+*.bin binary
+*.a binary
+*.gar binary
+*.png binary
+*.bmp binary
+*.jpg binary
+*.jpeg binary

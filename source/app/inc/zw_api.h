@@ -47,5 +47,16 @@ extern const volatile uint8_t dmm_digit_2, dmm_digit_3;
 extern const volatile uint8_t dmm_dp_0[];
 extern volatile uint8_t keypress_with_short_long_flag;
 void zw_scope_fetch_samples_generic(int32_t offset, uint32_t count);
+void zw_dmm_parse_rx_packet(const uint8_t *frame);
+void zw_fpga_load_siggen_wave_buffer(const uint16_t *table);
+void zw_siggen_enable_control(uint8_t enable);
+void zw_siggen_waveform_gen(uint8_t pattern);
+void zw_siggen_freq_duty(uint32_t freq_tenth_hz, uint32_t duty_permille);
+void zw_scope_update_hardware_check(uint8_t event);
+void zw_scope_exit_zoom_mode_and_update(void);
+void zw_scope_center_ch1_trace(void);
+void zw_scope_center_ch2_trace(void);
+void zw_scope_set_bandwidth_limit(uint8_t ch1_en, uint8_t ch2_en);
+void zw_auto_setup_handler(uint8_t event);
 
 #endif

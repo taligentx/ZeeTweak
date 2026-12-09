@@ -43,6 +43,7 @@ import os
 import re
 import sys
 import select
+import threading
 import zlib
 import base64
 import hashlib
@@ -1347,6 +1348,7 @@ def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
 DEFAULT_OUTPUT = "Zeeweii_Screenshot"
 LCD_SCREENSHOT_PREFIX = "Zeeweii_LCD_Screenshot"
 FPGA_CAPTURE_PREFIX = "Zeeweii_Waveform"
+ENVELOPE_PREFIX = "Zeeweii_Envelope"
 PUSH_BUFFER_PREFIX = "Zeeweii_Buffer"
 
 
@@ -1442,12 +1444,20 @@ FRAME_HELLO = 0x01
 FRAME_SET_BAUD = 0x02
 FRAME_LCD_SCREENSHOT = 0x10
 FRAME_FPGA_CAPTURE = 0x11
+FRAME_ENVELOPE = 0x12
+FRAME_DMM_READ = 0x13
+FRAME_SET_GEN_WAVE = 0x14
+FRAME_SCOPE_CTRL = 0x15
 FRAME_DATA_ACK = 0x40
 FRAME_ABORT = 0x41
 FRAME_INFO = 0x81
 FRAME_BAUD_STATUS = 0x82
 FRAME_LCD_SHOT_BEGIN = 0x90
 FRAME_FPGA_CAPTURE_BEGIN = 0x91
+FRAME_ENVELOPE_BEGIN = 0x92
+FRAME_DMM_DATA = 0x93
+FRAME_GEN_WAVE_STATUS = 0x94
+FRAME_SCOPE_STATE = 0x95
 FRAME_DATA = 0xC0
 FRAME_ERROR = 0xFF
 FRAME_MAX_CONTROL = 64
@@ -1457,7 +1467,80 @@ FRAME_CONTAINER_FPGA_CAPTURE = 2
 FRAME_PERSIST = 0x17
 FRAME_PERSIST_BEGIN = 0x97
 FRAME_CONTAINER_FLASH = 3
+FRAME_CONTAINER_ENVELOPE = 4
+CAP_ENVELOPE = 0x10
+CAP_DMM = 0x20
+CAP_GEN_WAVE = 0x40
 CAP_FLASH = 0x80
+CAP_CONTROL = 0x100
+CAP_WINDOW = 0x200
+DATA_ACK_WINDOW_MAX = 4
+DATA_ACK_WINDOW_DEFAULT = 2
+SCOPE_STATE_LEN = 32
+SCOPE_OP_QUERY = 0x00
+SCOPE_OP_SET_TIMEBASE = 0x01
+SCOPE_OP_SET_VDIV = 0x02
+SCOPE_OP_SET_CHANNEL = 0x03
+SCOPE_OP_SET_VERT_OFFSET = 0x04
+SCOPE_OP_SET_TRIGGER = 0x05
+SCOPE_OP_SET_TRIG_LEVEL = 0x06
+SCOPE_OP_SET_RUN_STATE = 0x07
+SCOPE_OP_ACTION = 0x08
+SCOPE_OP_SET_SIGGEN = 0x09
+SCOPE_CH_MASK_ENABLE = 0x01
+SCOPE_CH_MASK_COUPLING = 0x02
+SCOPE_CH_MASK_PROBE = 0x04
+SCOPE_CH_MASK_BW20M = 0x08
+SCOPE_TRIG_MASK_SOURCE = 0x01
+SCOPE_TRIG_MASK_MODE = 0x02
+SCOPE_TRIG_MASK_EDGE = 0x04
+SCOPE_TRIG_MASK_LEVELMODE = 0x08
+SCOPE_TRIG_LVL_PIXELS = 0x00
+SCOPE_TRIG_LVL_UV = 0x01
+SCOPE_ACT_AUTO = 0x01
+SCOPE_ACT_CENTER_CH1 = 0x02
+SCOPE_ACT_CENTER_CH2 = 0x03
+SCOPE_ACT_TRIG_50PCT = 0x04
+SCOPE_SG_MASK_ENABLE = 0x01
+SCOPE_SG_MASK_PATTERN = 0x02
+SCOPE_SG_MASK_DUTY = 0x04
+SCOPE_SG_MASK_FREQ = 0x08
+SCOPE_ST_FLAG_CH2 = 0x01
+SCOPE_ST_FLAG_TRIG_MANUAL = 0x02
+SCOPE_ST_FLAG_ROLL = 0x04
+SCOPE_ST_FLAG_ZOOM = 0x08
+SCOPE_ST_FLAG_MENU_OPEN = 0x10
+SCOPE_ST_FLAG_CH1_BW20M = 0x20
+SCOPE_ST_FLAG_CH2_BW20M = 0x40
+SCOPE_ST_FLAG_SIGGEN_EN = 0x80
+SCOPE_ST_TRIG_SRC_CH2 = 0x01
+SCOPE_ST_TRIG_MODE_NORM = 0x02
+SCOPE_ST_TRIG_EDGE_FALL = 0x04
+SCOPE_ST_SIGGEN_CUSTOM = 0x08
+ENVELOPE_MAGIC = b"ZWENV\0\0\0"
+ENVELOPE_VERSION = 1
+ENVELOPE_HEADER_LEN = 32
+ENVELOPE_COLUMNS = 300
+ENVELOPE_STATE_LEN = FPGA_CAPTURE_STATE_LEN
+ENVELOPE_FLAG_CH2 = 0x1
+ENVELOPE_FLAG_BUSY = 0x2
+ENVELOPE_FLAG_ROLL = 0x4
+ENVELOPE_FLAG_ZOOM = 0x8
+DMM_FS9922_LEN = 14
+DMM_DATA_LEN = 2 + DMM_FS9922_LEN
+DMM_FLAG_VALID = 0x01
+DMM_FLAG_ENABLED = 0x02
+DMM_FLAG_FULLSCREEN = 0x04
+GEN_WAVE_LEN = 256
+GEN_WAVE_CHUNK_LEN = 16
+GEN_WAVE_STATUS_LEN = 8
+GEN_WAVE_FLAG_COMMIT = 0x01
+GEN_WAVE_FLAG_ENABLE = 0x02
+GEN_WAVE_FLAG_RAW = 0x04
+GEN_WAVE_FLAG_RESTORE = 0x08
+GEN_WAVE_FLAG_DISABLE = 0x10
+GEN_STATUS_ENABLED = 0x01
+GEN_STATUS_CUSTOM = 0x02
 
 PERSIST_MAGIC = b"ZWFLSH\0\0"
 PERSIST_VERSION = 1
@@ -1515,6 +1598,10 @@ class LcdScreenshotError(Exception):
 
 
 class FpgaCaptureError(Exception):
+    pass
+
+
+class EnvelopeError(Exception):
     pass
 
 
@@ -1652,7 +1739,11 @@ def wait_frame(ser, parser, timeout, allow_corrupt=False):
                 parser.reset()
             if now - start >= timeout:
                 raise FrameTimeout("no frame within %.2f s" % timeout)
-            time.sleep(0.002)
+            wait_rx = getattr(ser, "wait_rx", None)
+            if wait_rx is not None:
+                wait_rx(min(0.02, max(0.001, timeout - (now - start))))
+            else:
+                time.sleep(0.002)
 
 
 def wire_timeout(baud, nbytes=40):
@@ -1677,11 +1768,13 @@ def scope_error(frame):
 
 
 class ScopeLink:
-    def __init__(self, ser):
+    def __init__(self, ser, ack_window=DATA_ACK_WINDOW_DEFAULT):
         self.ser = ser
         self.parser = FrameParser()
         self.seq = 0
         self.wave_xid = None
+        self.caps = None
+        self.ack_window = max(1, min(DATA_ACK_WINDOW_MAX, int(ack_window)))
         self.baud = getattr(ser, "baudrate", None) or SCOPE_BOOT_BAUD
 
     def next_seq(self):
@@ -1729,6 +1822,7 @@ class ScopeLink:
             if frame.type != FRAME_INFO or len(frame.payload) < 9:
                 raise LinkError("unexpected reply 0x%02X to HELLO" % frame.type)
             version, max_control, max_data, caps = struct.unpack_from("<BHHI", frame.payload, 0)
+            self.caps = caps
             return dict(version=version, max_control=max_control,
                         max_data=max_data, caps=caps)
         raise FrameTimeout("no INFO after %d attempts" % attempts)
@@ -1757,6 +1851,208 @@ class ScopeLink:
         return False
 
 
+
+    def envelope(self, timeout=2.0, caps=None, stats=None, debug=False, retries=2):
+        eff_caps = self.caps if caps is None else caps
+        if eff_caps is not None and not (eff_caps & CAP_ENVELOPE):
+            raise RemoteError("fast live envelope unsupported by firmware (caps: 0x%02X)" % eff_caps)
+        return self.fetch_retry(FRAME_ENVELOPE, FRAME_ENVELOPE_BEGIN,
+                                FRAME_CONTAINER_ENVELOPE, timeout, stats=stats,
+                                retries=retries, debug=debug, tail_wait=False)
+
+    def dmm_read(self, timeout=None, caps=None):
+        eff_caps = self.caps if caps is None else caps
+        if eff_caps is not None and not (eff_caps & CAP_DMM):
+            raise RemoteError("framed DMM reading unsupported by firmware (caps: 0x%02X)" % eff_caps)
+        timeout = timeout if timeout is not None else wire_timeout(self.baud)
+        _, frame, _ = self.request(FRAME_DMM_READ, timeout)
+        if frame.type != FRAME_DMM_DATA or len(frame.payload) < DMM_DATA_LEN:
+            raise LinkError("unexpected reply 0x%02X (%d B) to DMM_READ" % (frame.type, len(frame.payload)))
+        flags, mode_index = struct.unpack_from("<BB", frame.payload, 0)
+        packet = frame.payload[2:2 + DMM_FS9922_LEN]
+        return dict(flags=flags, mode_index=mode_index, packet=packet)
+
+    def gen_wave_cmd(self, offset=0, flags=0, samples=b"", timeout=None, caps=None):
+        eff_caps = self.caps if caps is None else caps
+        if eff_caps is not None and not (eff_caps & CAP_GEN_WAVE):
+            raise RemoteError("live arbitrary waveform upload unsupported by firmware (caps: 0x%02X)" % eff_caps)
+        data = bytes(samples)
+        if not 0 <= offset <= 255 or offset + len(data) > GEN_WAVE_LEN:
+            raise ValueError("invalid gen_wave slice offset=%d len=%d" % (offset, len(data)))
+        timeout = timeout if timeout is not None else wire_timeout(self.baud)
+        payload = struct.pack("<BB", offset, flags) + data
+        _, frame, _ = self.request(FRAME_SET_GEN_WAVE, timeout, payload=payload)
+        if frame.type != FRAME_GEN_WAVE_STATUS or len(frame.payload) < GEN_WAVE_STATUS_LEN:
+            raise LinkError("unexpected reply 0x%02X (%d B) to SET_GEN_WAVE" % (frame.type, len(frame.payload)))
+        status, st_flags, waveform_index, _reserved, freq_tenth_hz = struct.unpack_from("<BBBBI", frame.payload, 0)
+        if status != FRAME_OK:
+            raise ScopeError(status, FRAME_SET_GEN_WAVE)
+        return dict(
+            status=status,
+            flags=st_flags,
+            enabled=bool(st_flags & GEN_STATUS_ENABLED),
+            custom=bool(st_flags & GEN_STATUS_CUSTOM),
+            waveform_index=waveform_index,
+            freq_hz=freq_tenth_hz / 10.0,
+        )
+
+    def set_gen_wave(self, samples=None, enable=False, disable=False, raw=False,
+                     restore=False, timeout=None, caps=None):
+        if restore:
+            flags = GEN_WAVE_FLAG_RESTORE
+            if enable:
+                flags |= GEN_WAVE_FLAG_ENABLE
+            if disable:
+                flags |= GEN_WAVE_FLAG_DISABLE
+            return self.gen_wave_cmd(0, flags, b"", timeout=timeout, caps=caps)
+        if samples is None:
+            flags = 0
+            if enable:
+                flags |= GEN_WAVE_FLAG_ENABLE
+            if disable:
+                flags |= GEN_WAVE_FLAG_DISABLE
+            return self.gen_wave_cmd(0, flags, b"", timeout=timeout, caps=caps)
+        data = bytes(samples)
+        if len(data) != GEN_WAVE_LEN:
+            raise ValueError("arbitrary waveform must be exactly %d bytes, got %d" % (GEN_WAVE_LEN, len(data)))
+        commit_flags = GEN_WAVE_FLAG_COMMIT
+        if enable:
+            commit_flags |= GEN_WAVE_FLAG_ENABLE
+        if disable:
+            commit_flags |= GEN_WAVE_FLAG_DISABLE
+        if raw:
+            commit_flags |= GEN_WAVE_FLAG_RAW
+        res = None
+        for off in range(0, GEN_WAVE_LEN, GEN_WAVE_CHUNK_LEN):
+            chunk = data[off:off + GEN_WAVE_CHUNK_LEN]
+            is_last = (off + len(chunk)) >= GEN_WAVE_LEN
+            res = self.gen_wave_cmd(off, commit_flags if is_last else 0, chunk,
+                                    timeout=timeout, caps=caps)
+        return res
+
+    def scope_ctrl(self, payload=b"\x00", timeout=None, caps=None):
+        eff_caps = self.caps if caps is None else caps
+        if eff_caps is not None and not (eff_caps & CAP_CONTROL):
+            raise RemoteError("remote scope control unsupported by firmware (caps: 0x%03X)" % eff_caps)
+        timeout = timeout if timeout is not None else wire_timeout(self.baud)
+        _, frame, _ = self.request(FRAME_SCOPE_CTRL, timeout, payload=bytes(payload))
+        if frame.type != FRAME_SCOPE_STATE or len(frame.payload) < SCOPE_STATE_LEN:
+            raise LinkError("unexpected reply 0x%02X (%d B) to SCOPE_CTRL" % (frame.type, len(frame.payload)))
+        (
+            status, system_state, run_state, flags, tb_idx,
+            ch1_vdiv, ch1_mode, ch2_vdiv, ch2_mode,
+            trig_flags, trig_adc, sg_pattern,
+            ch1_voff, ch2_voff, trig_px, sg_duty_pm,
+            sg_freq10, trig_off_uv, _reserved,
+        ) = struct.unpack_from("<12B3hHIiI", frame.payload, 0)
+        if status != FRAME_OK:
+            raise ScopeError(status, FRAME_SCOPE_CTRL)
+        return dict(
+            status=status,
+            system_state=system_state,
+            run_state=run_state,
+            flags=flags,
+            ch2_enabled=bool(flags & SCOPE_ST_FLAG_CH2),
+            trig_manual=bool(flags & SCOPE_ST_FLAG_TRIG_MANUAL),
+            roll=bool(flags & SCOPE_ST_FLAG_ROLL),
+            zoom=bool(flags & SCOPE_ST_FLAG_ZOOM),
+            menu_open=bool(flags & SCOPE_ST_FLAG_MENU_OPEN),
+            ch1_bw20m=bool(flags & SCOPE_ST_FLAG_CH1_BW20M),
+            ch2_bw20m=bool(flags & SCOPE_ST_FLAG_CH2_BW20M),
+            siggen_enabled=bool(flags & SCOPE_ST_FLAG_SIGGEN_EN),
+            timebase_index=tb_idx,
+            ch1_vdiv_index=ch1_vdiv,
+            ch1_coupling=ch1_mode & 0x01,
+            ch1_probe=(ch1_mode >> 1) & 0x03,
+            ch1_vert_offset_px=ch1_voff,
+            ch2_vdiv_index=ch2_vdiv,
+            ch2_coupling=ch2_mode & 0x01,
+            ch2_probe=(ch2_mode >> 1) & 0x03,
+            ch2_vert_offset_px=ch2_voff,
+            trig_source=1 if (trig_flags & SCOPE_ST_TRIG_SRC_CH2) else 0,
+            trig_mode=1 if (trig_flags & SCOPE_ST_TRIG_MODE_NORM) else 0,
+            trig_edge=1 if (trig_flags & SCOPE_ST_TRIG_EDGE_FALL) else 0,
+            siggen_custom=bool(trig_flags & SCOPE_ST_SIGGEN_CUSTOM),
+            trig_level_adc=trig_adc,
+            trig_level_px=trig_px,
+            trig_offset_uv=trig_off_uv,
+            siggen_pattern=sg_pattern,
+            siggen_duty_permille=sg_duty_pm,
+            siggen_freq_hz=sg_freq10 / 10.0,
+        )
+
+    def scope_query(self, timeout=None, caps=None):
+        return self.scope_ctrl(bytes([SCOPE_OP_QUERY]), timeout=timeout, caps=caps)
+
+    def scope_set_timebase(self, idx, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BB", SCOPE_OP_SET_TIMEBASE, idx), timeout=timeout, caps=caps)
+
+    def scope_set_vdiv(self, ch, idx, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BBB", SCOPE_OP_SET_VDIV, ch, idx), timeout=timeout, caps=caps)
+
+    def scope_set_channel(self, ch, enable=None, coupling=None, probe=None, bw20m=None, timeout=None, caps=None):
+        mask = 0
+        vals = 0
+        if enable is not None:
+            mask |= SCOPE_CH_MASK_ENABLE
+            if enable:
+                vals |= 0x01
+        if coupling is not None:
+            mask |= SCOPE_CH_MASK_COUPLING
+            if coupling:
+                vals |= 0x02
+        if probe is not None:
+            mask |= SCOPE_CH_MASK_PROBE
+            vals |= (probe & 0x03) << 2
+        if bw20m is not None:
+            mask |= SCOPE_CH_MASK_BW20M
+            if bw20m:
+                vals |= 0x10
+        return self.scope_ctrl(struct.pack("<BBBB", SCOPE_OP_SET_CHANNEL, ch, mask, vals), timeout=timeout, caps=caps)
+
+    def scope_set_vert_offset(self, ch, px, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BBh", SCOPE_OP_SET_VERT_OFFSET, ch, int(px)), timeout=timeout, caps=caps)
+
+    def scope_set_trigger(self, source=None, mode=None, edge=None, level_manual=None, timeout=None, caps=None):
+        mask = 0
+        src = 0 if source is None else int(source)
+        md = 0 if mode is None else int(mode)
+        ed = 0 if edge is None else int(edge)
+        lm = 0 if level_manual is None else (1 if level_manual else 0)
+        if source is not None:
+            mask |= SCOPE_TRIG_MASK_SOURCE
+        if mode is not None:
+            mask |= SCOPE_TRIG_MASK_MODE
+        if edge is not None:
+            mask |= SCOPE_TRIG_MASK_EDGE
+        if level_manual is not None:
+            mask |= SCOPE_TRIG_MASK_LEVELMODE
+        return self.scope_ctrl(struct.pack("<6B", SCOPE_OP_SET_TRIGGER, mask, src, md, ed, lm), timeout=timeout, caps=caps)
+
+    def scope_set_trig_level(self, val, mode=SCOPE_TRIG_LVL_PIXELS, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BBi", SCOPE_OP_SET_TRIG_LEVEL, mode, int(val)), timeout=timeout, caps=caps)
+
+    def scope_set_run_state(self, state, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BB", SCOPE_OP_SET_RUN_STATE, int(state)), timeout=timeout, caps=caps)
+
+    def scope_action(self, action, timeout=None, caps=None):
+        return self.scope_ctrl(struct.pack("<BB", SCOPE_OP_ACTION, int(action)), timeout=timeout, caps=caps)
+
+    def scope_set_siggen(self, enable=None, pattern=None, duty_permille=None, freq_tenth_hz=None, timeout=None, caps=None):
+        mask = 0
+        en = 0 if enable is None else (1 if enable else 0)
+        pat = 0 if pattern is None else int(pattern)
+        duty = 500 if duty_permille is None else int(duty_permille)
+        freq = 10000 if freq_tenth_hz is None else int(freq_tenth_hz)
+        if enable is not None:
+            mask |= SCOPE_SG_MASK_ENABLE
+        if pattern is not None:
+            mask |= SCOPE_SG_MASK_PATTERN
+        if duty_permille is not None:
+            mask |= SCOPE_SG_MASK_DUTY
+        if freq_tenth_hz is not None:
+            mask |= SCOPE_SG_MASK_FREQ
+        return self.scope_ctrl(struct.pack("<BBBBHI", SCOPE_OP_SET_SIGGEN, mask, en, pat, duty, freq), timeout=timeout, caps=caps)
 
     def persist(self, addr=PERSIST_BASE, length=None, timeout=5.0, caps=None,
                 stats=None, debug=False, retries=2):
@@ -1788,7 +2084,7 @@ class ScopeLink:
         raise LinkError("request failed")
 
     def fetch(self, req_type, begin_type, container, timeout, stats=None,
-              payload=b""):
+              payload=b"", tail_wait=True):
         if stats is None:
             stats = {}
         stats.update(frames=0, request_tries=0, busy_retries=0,
@@ -1818,10 +2114,15 @@ class ScopeLink:
         if not 0 < frame_size <= FRAME_MAX_DATA:
             raise LinkError("bad BEGIN frame size %d" % frame_size)
 
-        self.send(FRAME_DATA_ACK, xid, struct.pack("<HHB", xid, 0, FRAME_OK))
+        window = self.ack_window if (self.caps is not None and (self.caps & CAP_WINDOW)) else 1
+        if window > 1:
+            self.send(FRAME_DATA_ACK, xid, struct.pack("<HHBB", xid, 0, FRAME_OK, window))
+        else:
+            self.send(FRAME_DATA_ACK, xid, struct.pack("<HHB", xid, 0, FRAME_OK))
 
         data = bytearray()
         expected = 0
+        nak_sent_for_seq = None
         t_ack = ack_timeout(self.baud, frame_size)
         while len(data) < total:
             try:
@@ -1832,10 +2133,15 @@ class ScopeLink:
                 raise scope_error(frame)
             if not frame.crc_ok:
                 stats["crc_retries"] += 1
-                self.send(FRAME_DATA_ACK, expected, struct.pack("<HHB", xid, expected, FRAME_CRC_ERROR))
+                if window == 1 or nak_sent_for_seq != expected:
+                    nak_sent_for_seq = expected
+                    self.send(FRAME_DATA_ACK, expected, struct.pack("<HHB", xid, expected, FRAME_CRC_ERROR))
                 continue
-            if frame.type in (FRAME_LCD_SHOT_BEGIN, FRAME_FPGA_CAPTURE_BEGIN) and frame.seq == xid:
-                self.send(FRAME_DATA_ACK, xid, struct.pack("<HHB", xid, 0, FRAME_OK))
+            if frame.type == begin_type and frame.seq == xid:
+                if window > 1:
+                    self.send(FRAME_DATA_ACK, xid, struct.pack("<HHBB", xid, 0, FRAME_OK, window))
+                else:
+                    self.send(FRAME_DATA_ACK, xid, struct.pack("<HHB", xid, 0, FRAME_OK))
                 continue
             if frame.type != FRAME_DATA:
                 continue
@@ -1844,30 +2150,34 @@ class ScopeLink:
                     raise LinkError("DATA %d has %d bytes, %d already of %d" % (expected, len(frame.payload), len(data), total))
                 data.extend(frame.payload)
                 expected += 1
+                nak_sent_for_seq = None
                 self.send(FRAME_DATA_ACK, frame.seq, struct.pack("<HHB", xid, expected, FRAME_OK))
             elif frame.seq < expected:
                 stats["duplicates"] += 1
                 self.send(FRAME_DATA_ACK, frame.seq, struct.pack("<HHB", xid, expected, FRAME_OK))
             else:
                 stats["out_of_order"] += 1
-                self.send(FRAME_DATA_ACK, expected, struct.pack("<HHB", xid, expected, FRAME_OUT_OF_ORDER))
+                if window == 1 or nak_sent_for_seq != expected:
+                    nak_sent_for_seq = expected
+                    self.send(FRAME_DATA_ACK, expected, struct.pack("<HHB", xid, expected, FRAME_OUT_OF_ORDER))
 
         stats["frames"] = expected
 
-        end = time.monotonic() + 3.0 * t_ack
-        while time.monotonic() < end:
-            try:
-                frame = wait_frame(self.ser, self.parser, min(0.05, max(0.01, end - time.monotonic())))
-            except FrameTimeout:
-                continue
-            if frame.type == FRAME_DATA and frame.seq == expected - 1:
-                self.send(FRAME_DATA_ACK, frame.seq, struct.pack("<HHB", xid, expected, FRAME_OK))
+        if tail_wait:
+            end = time.monotonic() + 3.0 * t_ack
+            while time.monotonic() < end:
+                try:
+                    frame = wait_frame(self.ser, self.parser, min(0.05, max(0.01, end - time.monotonic())))
+                except FrameTimeout:
+                    continue
+                if frame.type == FRAME_DATA and frame.seq == expected - 1:
+                    self.send(FRAME_DATA_ACK, frame.seq, struct.pack("<HHB", xid, expected, FRAME_OK))
         return bytes(data), stats
 
-    def fetch_retry(self, req_type, begin_type, container, timeout, stats=None, retries=2, debug=False, payload=b""):
+    def fetch_retry(self, req_type, begin_type, container, timeout, stats=None, retries=2, debug=False, payload=b"", tail_wait=True):
         for attempt in range(retries + 1):
             try:
-                return self.fetch(req_type, begin_type, container, timeout, stats, payload)
+                return self.fetch(req_type, begin_type, container, timeout, stats, payload, tail_wait=tail_wait)
             except TransferStall as e:
                 if attempt == retries:
                     raise
@@ -1941,8 +2251,8 @@ def negotiate_baud(link, target):
     raise LinkError("link lost after retuning; power-cycle the scope or retry")
 
 
-def open_link(ser, target):
-    link = ScopeLink(ser)
+def open_link(ser, target, ack_window=DATA_ACK_WINDOW_DEFAULT):
+    link = ScopeLink(ser, ack_window=ack_window)
     rates = [SCOPE_BOOT_BAUD]
     if target != SCOPE_BOOT_BAUD and target in BAUD_RATES:
         rates.append(target)
@@ -1969,6 +2279,76 @@ def drain_serial(ser, idle=0.2, limit=1.0):
             time.sleep(idle)
             if not ser.in_waiting:
                 return
+
+
+def format_fs9922_packet(packet):
+    if len(packet) != DMM_FS9922_LEN or packet[5] != 0x20 or packet[12:14] != b"\r\n":
+        raise LinkError("invalid FS9922 packet (%s)" % packet.hex())
+    sign = chr(packet[0]) if packet[0] in (0x2B, 0x2D) else "?"
+    digits = packet[1:5].decode("ascii", "replace")
+    point_map = {ord("0"): 0, ord("1"): 1, ord("2"): 2, ord("4"): 3}
+    dp = point_map.get(packet[6])
+    if digits == "?0:?" or any(c not in "0123456789" for c in digits):
+        value_text = "OL"
+    elif dp is None or dp == 0:
+        value_text = sign + digits
+    else:
+        value_text = sign + digits[:dp] + "." + digits[dp:]
+
+    sb1, sb2, sb3, sb4 = packet[7], packet[8], packet[9], packet[10]
+    prefix = ""
+    if sb2 & 0x02: prefix = "n"
+    elif sb3 & 0x80: prefix = "u"
+    elif sb3 & 0x40: prefix = "m"
+    elif sb3 & 0x20: prefix = "k"
+    elif sb3 & 0x10: prefix = "M"
+
+    unit = ""
+    if sb4 & 0x80: unit = "V"
+    elif sb4 & 0x40: unit = "A"
+    elif sb4 & 0x20: unit = "Ohm"
+    elif sb4 & 0x10: unit = "hFE"
+    elif sb4 & 0x08: unit = "Hz"
+    elif sb4 & 0x04: unit = "F"
+    elif sb4 & 0x02: unit = "C"
+    elif sb4 & 0x01: unit = "F"
+    elif sb3 & 0x02: unit = "%"
+
+    flags = []
+    if sb1 & 0x10: flags.append("DC")
+    if sb1 & 0x08: flags.append("AC")
+    if sb1 & 0x20: flags.append("AUTO")
+    if sb1 & 0x04: flags.append("REL")
+    if sb1 & 0x02: flags.append("HOLD")
+    if sb3 & 0x08: flags.append("BEEP")
+    if sb3 & 0x04: flags.append("DIODE")
+    if sb2 & 0x20: flags.append("MAX")
+    if sb2 & 0x10: flags.append("MIN")
+    if sb2 & 0x04: flags.append("BAT")
+
+    unit_text = prefix + unit
+    parts = [value_text]
+    if unit_text:
+        parts.append(unit_text)
+    if flags:
+        parts.append("[" + " ".join(flags) + "]")
+    return " ".join(parts)
+
+
+def dmm_capture_reading(link, debug=False):
+    reading = link.dmm_read()
+    flags = reading["flags"]
+    mode = reading["mode_index"]
+    pkt = reading["packet"]
+    state = "fullscreen" if (flags & DMM_FLAG_FULLSCREEN) else ("enabled" if (flags & DMM_FLAG_ENABLED) else "off")
+    if not (flags & DMM_FLAG_VALID):
+        print(f"DMM: no valid reading (mode={mode}, ui={state})")
+        return
+    text = format_fs9922_packet(pkt)
+    if debug:
+        print(f"DMM: {text} (mode={mode}, ui={state}, raw={pkt.hex()})")
+    else:
+        print(f"DMM: {text} (ui={state})")
 
 
 def lcd_screenshot_rle_decode(encoded, expect):
@@ -2557,6 +2937,65 @@ def fpga_capture_path(prefix):
     return unique_stem(prefix, ".bin")
 
 
+def parse_envelope(blob):
+    if len(blob) < ENVELOPE_HEADER_LEN:
+        raise EnvelopeError("envelope truncated (%d B)" % len(blob))
+    if blob[:8] != ENVELOPE_MAGIC:
+        raise EnvelopeError("bad envelope magic %r" % (blob[:8],))
+    version, flags, columns, state_len, tick_ms, crc_want = struct.unpack_from("<6I", blob, 8)
+    if version != ENVELOPE_VERSION:
+        raise EnvelopeError("unsupported envelope version %d" % version)
+    if columns != ENVELOPE_COLUMNS or state_len != ENVELOPE_STATE_LEN:
+        raise EnvelopeError("unexpected envelope dimensions (%d cols, %d B state)" % (columns, state_len))
+    has_ch2 = bool(flags & ENVELOPE_FLAG_CH2)
+    trace_len = (4 if has_ch2 else 2) * columns
+    expect_len = ENVELOPE_HEADER_LEN + trace_len + state_len
+    if len(blob) != expect_len:
+        raise EnvelopeError("envelope length %d B, expected %d B" % (len(blob), expect_len))
+    payload = blob[ENVELOPE_HEADER_LEN:]
+    crc_got = zlib.crc32(payload) & 0xFFFFFFFF
+    if crc_got != crc_want:
+        raise EnvelopeError("envelope CRC-32 mismatch (0x%08X != 0x%08X)" % (crc_got, crc_want))
+    ch1_min = payload[0:columns]
+    ch1_max = payload[columns:2 * columns]
+    if has_ch2:
+        ch2_min = payload[2 * columns:3 * columns]
+        ch2_max = payload[3 * columns:4 * columns]
+    else:
+        ch2_min = bytes(columns)
+        ch2_max = bytes(columns)
+    state = payload[trace_len:trace_len + state_len]
+    screenshot_buf = ch1_min + ch1_max + ch2_min + ch2_max + state + bytes(2048 - 4 * columns - state_len)
+    return dict(version=version, flags=flags, columns=columns, tick_ms=tick_ms,
+                ch1_min=ch1_min, ch1_max=ch1_max,
+                ch2_min=ch2_min if has_ch2 else None,
+                ch2_max=ch2_max if has_ch2 else None,
+                state=state, screenshot_buf=screenshot_buf)
+
+
+def envelope_process_buffer(blob, stem, args):
+    env = parse_envelope(blob)
+    process_capture(env["screenshot_buf"], stem, args)
+    return True
+
+
+def envelope_capture_request(link, prefix, args):
+    print("\nRequesting live envelope...")
+    stats = {}
+    try:
+        data, _ = link.envelope(stats=stats, debug=args.debug)
+    except Exception:
+        print(format_transfer_stats(stats))
+        raise
+    if args.debug:
+        print(format_transfer_stats(stats))
+    stem = fpga_capture_path(prefix)
+    path = f"{stem}.bin"
+    with open(path, "wb") as f: f.write(data)
+    print(f"Saved data:       {path}")
+    envelope_process_buffer(data, stem, args)
+
+
 def fpga_capture_request(link, prefix, args):
     print("\nRequesting waveform capture...")
     stats = {}
@@ -2576,7 +3015,710 @@ def fpga_capture_request(link, prefix, args):
     fpga_capture_process_buffer(data, stem, args)
 
 
+WINUSB_PORT = "winusb"
+CH340_VID = 0x1A86
+CH340_PID = 0x7523
+
+
+def ch340_baud_divisor(baud):
+    """Compute CH340 0x1312 divisor register word for a 48 MHz clock."""
+    if baud <= 0:
+        raise ValueError("invalid CH340 baud rate: %r" % (baud,))
+    best = None
+    best_err = float("inf")
+    for fact in (0, 1):
+        for ps in (3, 2, 1, 0):
+            scale = 1 << (12 - 3 * ps - fact)
+            div = round(48_000_000 / (scale * baud))
+            min_div = 9 if fact else 2
+            if div < min_div:
+                div = min_div
+            elif div > 256:
+                div = 256
+            actual = 48_000_000 / (scale * div)
+            err = abs(actual - baud) / baud
+            if err < best_err:
+                best_err = err
+                low = 0x80 | (fact << 2) | ps
+                high = (256 - div) & 0xFF
+                best = (high << 8) | low
+    return best
+
+
+def is_winusb_port(port):
+    return isinstance(port, str) and port.strip().lower() in (WINUSB_PORT, "usb")
+
+
+def _winusb_find_ch340_paths():
+    """Locate Windows WinUSB device interface paths for CH340 (1A86:7523)."""
+    if not WINDOWS:
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+
+    DIGCF_PRESENT = 0x00000002
+    DIGCF_ALLCLASSES = 0x00000004
+    DIGCF_DEVICEINTERFACE = 0x00000010
+    SPDRP_HARDWAREID = 0x00000001
+    SPDRP_SERVICE = 0x00000004
+    DICS_FLAG_GLOBAL = 0x00000001
+    DIREG_DEV = 0x00000001
+    KEY_READ = 0x20019
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    PTR_SIZE = ctypes.sizeof(ctypes.c_void_p)
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class SP_DEVINFO_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("ClassGuid", GUID),
+            ("DevInst", wintypes.DWORD),
+            ("Reserved", ctypes.c_void_p),
+        ]
+
+    class SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("InterfaceClassGuid", GUID),
+            ("Flags", wintypes.DWORD),
+            ("Reserved", ctypes.c_void_p),
+        ]
+
+    setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.POINTER(GUID), wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
+    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
+    setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(SP_DEVINFO_DATA)]
+    setupapi.SetupDiEnumDeviceInfo.restype = wintypes.BOOL
+    setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(SP_DEVINFO_DATA), wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    setupapi.SetupDiGetDeviceRegistryPropertyW.restype = wintypes.BOOL
+    setupapi.SetupDiOpenDevRegKey.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(SP_DEVINFO_DATA), wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    ]
+    setupapi.SetupDiOpenDevRegKey.restype = ctypes.c_void_p
+    setupapi.SetupDiEnumDeviceInterfaces.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(GUID),
+        wintypes.DWORD, ctypes.POINTER(SP_DEVICE_INTERFACE_DATA),
+    ]
+    setupapi.SetupDiEnumDeviceInterfaces.restype = wintypes.BOOL
+    setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(SP_DEVICE_INTERFACE_DATA), ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    setupapi.SetupDiGetDeviceInterfaceDetailW.restype = wintypes.BOOL
+    advapi32.RegQueryValueExW.argtypes = [
+        ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.RegQueryValueExW.restype = wintypes.LONG
+    advapi32.RegCloseKey.argtypes = [ctypes.c_void_p]
+    advapi32.RegCloseKey.restype = wintypes.LONG
+    ole32.CLSIDFromString.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(GUID)]
+    ole32.CLSIDFromString.restype = ctypes.c_long
+    _ = kernel32
+
+    def read_dev_prop_wstr(hinfo, devinfo, prop):
+        needed = wintypes.DWORD(0)
+        setupapi.SetupDiGetDeviceRegistryPropertyW(
+            hinfo, ctypes.byref(devinfo), prop, None, None, 0, ctypes.byref(needed)
+        )
+        if needed.value == 0:
+            return ""
+        buf = ctypes.create_string_buffer(needed.value)
+        if not setupapi.SetupDiGetDeviceRegistryPropertyW(
+            hinfo, ctypes.byref(devinfo), prop, None, buf, needed.value, None
+        ):
+            return ""
+        return buf.raw.decode("utf-16-le", "ignore")
+
+    def parse_guid(text):
+        g = GUID()
+        if ole32.CLSIDFromString(text, ctypes.byref(g)) == 0:
+            return g
+        return None
+
+    target_tag = "vid_%04x&pid_%04x" % (CH340_VID, CH340_PID)
+    guid_strings = []
+
+    hdevs = setupapi.SetupDiGetClassDevsW(None, "USB", None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
+    if hdevs != INVALID_HANDLE_VALUE and hdevs:
+        try:
+            idx = 0
+            while True:
+                devinfo = SP_DEVINFO_DATA()
+                devinfo.cbSize = ctypes.sizeof(SP_DEVINFO_DATA)
+                if not setupapi.SetupDiEnumDeviceInfo(hdevs, idx, ctypes.byref(devinfo)):
+                    break
+                idx += 1
+                hwid = read_dev_prop_wstr(hdevs, devinfo, SPDRP_HARDWAREID).lower()
+                if target_tag not in hwid:
+                    continue
+                service = read_dev_prop_wstr(hdevs, devinfo, SPDRP_SERVICE).rstrip("\x00").lower()
+                if service != "winusb":
+                    continue
+                hkey = setupapi.SetupDiOpenDevRegKey(
+                    hdevs, ctypes.byref(devinfo), DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ
+                )
+                if hkey and hkey != INVALID_HANDLE_VALUE:
+                    try:
+                        for val_name in ("DeviceInterfaceGUIDs", "DeviceInterfaceGUID"):
+                            size = wintypes.DWORD(0)
+                            if advapi32.RegQueryValueExW(hkey, val_name, None, None, None, ctypes.byref(size)) == 0 and size.value:
+                                raw = ctypes.create_string_buffer(size.value)
+                                if advapi32.RegQueryValueExW(hkey, val_name, None, None, raw, ctypes.byref(size)) == 0:
+                                    text = raw.raw[:size.value].decode("utf-16-le", "ignore")
+                                    for item in text.split("\x00"):
+                                        item = item.strip()
+                                        if item and item not in guid_strings:
+                                            guid_strings.append(item)
+                    finally:
+                        advapi32.RegCloseKey(hkey)
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(hdevs)
+
+    # Always include standard USB device interface GUID as fallback
+    usb_guid = "{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
+    if usb_guid not in guid_strings:
+        guid_strings.append(usb_guid)
+
+    paths = []
+    detail_cb = 8 if PTR_SIZE == 8 else 6
+    for gstr in guid_strings:
+        guid = parse_guid(gstr)
+        if guid is None:
+            continue
+        hif = setupapi.SetupDiGetClassDevsW(
+            ctypes.byref(guid), None, None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+        )
+        if hif == INVALID_HANDLE_VALUE or not hif:
+            continue
+        try:
+            idx = 0
+            while True:
+                ifdata = SP_DEVICE_INTERFACE_DATA()
+                ifdata.cbSize = ctypes.sizeof(SP_DEVICE_INTERFACE_DATA)
+                if not setupapi.SetupDiEnumDeviceInterfaces(hif, None, ctypes.byref(guid), idx, ctypes.byref(ifdata)):
+                    break
+                idx += 1
+                req = wintypes.DWORD(0)
+                setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    hif, ctypes.byref(ifdata), None, 0, ctypes.byref(req), None
+                )
+                if req.value <= 4:
+                    continue
+                buf = ctypes.create_string_buffer(req.value)
+                struct.pack_into("<I", buf, 0, detail_cb)
+                if not setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    hif, ctypes.byref(ifdata), buf, req.value, None, None
+                ):
+                    continue
+                path = buf.raw[4:req.value].decode("utf-16-le", "ignore").split("\x00", 1)[0]
+                if target_tag in path.lower() and path not in paths:
+                    paths.append(path)
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(hif)
+    return paths
+
+
+class WinUsbCh340Serial:
+    """Direct Windows WinUSB CH340 driver exposing a pyserial-like interface."""
+
+    NUM_RX_SLOTS = 32
+    RX_PIPE_POLICY_AUTO_CLEAR_STALL = 0x02
+    PIPE_POLICY_TRANSFER_TIMEOUT = 0x03
+    RX_PIPE_POLICY_RAW_IO = 0x07
+
+    def __init__(self, baud=SCOPE_BOOT_BAUD, timeout=1.0, device_path=None):
+        if not WINDOWS:
+            raise LinkError("WinUSB transport (--usb) is only available on Windows")
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._winusb = ctypes.WinDLL("winusb", use_last_error=True)
+        self._bind_api()
+
+        self.port = WINUSB_PORT
+        self.timeout = timeout
+        self._baud = int(baud)
+        self._dev_handle = None
+        self._winusb_handle = None
+        self._in_pipe = 0x82
+        self._out_pipe = 0x02
+        self._in_pkt_size = 32
+        self._tx_event = None
+        self._stop_event = None
+        self._rx_buf = bytearray()
+        self._rx_lock = threading.Lock()
+        self._rx_cond = threading.Condition(self._rx_lock)
+        self._rx_error = None
+        self._reader_thread = None
+        self._closed = False
+        self.is_open = False
+
+        self._open(device_path)
+
+    def _bind_api(self):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        k32 = self._k32
+        wu = self._winusb
+
+        class OVERLAPPED(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        class WINUSB_SETUP_PACKET(ctypes.Structure):
+            _pack_ = 1
+            _fields_ = [
+                ("RequestType", ctypes.c_ubyte),
+                ("Request", ctypes.c_ubyte),
+                ("Value", ctypes.c_ushort),
+                ("Index", ctypes.c_ushort),
+                ("Length", ctypes.c_ushort),
+            ]
+
+        class USB_INTERFACE_DESCRIPTOR(ctypes.Structure):
+            _pack_ = 1
+            _fields_ = [
+                ("bLength", ctypes.c_ubyte),
+                ("bDescriptorType", ctypes.c_ubyte),
+                ("bInterfaceNumber", ctypes.c_ubyte),
+                ("bAlternateSetting", ctypes.c_ubyte),
+                ("bNumEndpoints", ctypes.c_ubyte),
+                ("bInterfaceClass", ctypes.c_ubyte),
+                ("bInterfaceSubClass", ctypes.c_ubyte),
+                ("bInterfaceProtocol", ctypes.c_ubyte),
+                ("iInterface", ctypes.c_ubyte),
+            ]
+
+        class WINUSB_PIPE_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PipeType", ctypes.c_int),
+                ("PipeId", ctypes.c_ubyte),
+                ("MaximumPacketSize", ctypes.c_ushort),
+                ("Interval", ctypes.c_ubyte),
+            ]
+
+        self._OVERLAPPED = OVERLAPPED
+        self._SETUP_PACKET = WINUSB_SETUP_PACKET
+        self._IF_DESC = USB_INTERFACE_DESCRIPTOR
+        self._PIPE_INFO = WINUSB_PIPE_INFORMATION
+
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.SetEvent.restype = wintypes.BOOL
+        k32.ResetEvent.argtypes = [wintypes.HANDLE]
+        k32.ResetEvent.restype = wintypes.BOOL
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD]
+        k32.WaitForMultipleObjects.restype = wintypes.DWORD
+        k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k32.CancelIoEx.restype = wintypes.BOOL
+
+        wu.WinUsb_Initialize.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)]
+        wu.WinUsb_Initialize.restype = wintypes.BOOL
+        wu.WinUsb_Free.argtypes = [ctypes.c_void_p]
+        wu.WinUsb_Free.restype = wintypes.BOOL
+        wu.WinUsb_QueryInterfaceSettings.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.POINTER(USB_INTERFACE_DESCRIPTOR)]
+        wu.WinUsb_QueryInterfaceSettings.restype = wintypes.BOOL
+        wu.WinUsb_QueryPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_ubyte, ctypes.POINTER(WINUSB_PIPE_INFORMATION)]
+        wu.WinUsb_QueryPipe.restype = wintypes.BOOL
+        wu.WinUsb_SetPipePolicy.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p]
+        wu.WinUsb_SetPipePolicy.restype = wintypes.BOOL
+        wu.WinUsb_AbortPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+        wu.WinUsb_AbortPipe.restype = wintypes.BOOL
+        wu.WinUsb_FlushPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+        wu.WinUsb_FlushPipe.restype = wintypes.BOOL
+        wu.WinUsb_ControlTransfer.argtypes = [
+            ctypes.c_void_p, WINUSB_SETUP_PACKET, ctypes.c_void_p,
+            wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), ctypes.c_void_p,
+        ]
+        wu.WinUsb_ControlTransfer.restype = wintypes.BOOL
+        wu.WinUsb_ReadPipe.argtypes = [
+            ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p,
+            wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), ctypes.POINTER(OVERLAPPED),
+        ]
+        wu.WinUsb_ReadPipe.restype = wintypes.BOOL
+        wu.WinUsb_WritePipe.argtypes = [
+            ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p,
+            wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), ctypes.POINTER(OVERLAPPED),
+        ]
+        wu.WinUsb_WritePipe.restype = wintypes.BOOL
+        wu.WinUsb_GetOverlappedResult.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(OVERLAPPED),
+            ctypes.POINTER(wintypes.ULONG), wintypes.BOOL,
+        ]
+        wu.WinUsb_GetOverlappedResult.restype = wintypes.BOOL
+
+    def _open(self, device_path):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        GENERIC_READ = 0x80000000
+        GENERIC_WRITE = 0x40000000
+        FILE_SHARE_READ = 0x00000001
+        FILE_SHARE_WRITE = 0x00000002
+        OPEN_EXISTING = 3
+        FILE_FLAG_OVERLAPPED = 0x40000000
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        candidates = [device_path] if device_path else _winusb_find_ch340_paths()
+        if not candidates:
+            raise LinkError("no WinUSB CH340 device (1A86:7523) found; check USB connection and Zadig WinUSB driver")
+
+        last_err = None
+        for path in candidates:
+            hdev = self._k32.CreateFileW(
+                path, GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, None,
+                OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None,
+            )
+            if hdev == INVALID_HANDLE_VALUE or not hdev:
+                last_err = ctypes.get_last_error()
+                continue
+            hwu = ctypes.c_void_p(0)
+            if not self._winusb.WinUsb_Initialize(hdev, ctypes.byref(hwu)):
+                last_err = ctypes.get_last_error()
+                self._k32.CloseHandle(hdev)
+                continue
+            self._dev_handle = hdev
+            self._winusb_handle = hwu.value
+            self.device_path = path
+            break
+
+        if not self._winusb_handle:
+            raise LinkError("cannot initialize WinUSB CH340 device (Win32 error %s); ensure zeebench or another app does not hold it open" % (last_err,))
+
+        try:
+            self._discover_pipes()
+            self._configure_pipes()
+            self._ch340_init(self._baud)
+            self._tx_event = self._k32.CreateEventW(None, True, False, None)
+            self._stop_event = self._k32.CreateEventW(None, True, False, None)
+            self.is_open = True
+            self._reader_thread = threading.Thread(
+                target=self._reader_loop, name="winusb-ch340-rx", daemon=True
+            )
+            self._reader_thread.start()
+        except Exception:
+            self.close()
+            raise
+
+    def _discover_pipes(self):
+        ctypes = self._ctypes
+        if_desc = self._IF_DESC()
+        if not self._winusb.WinUsb_QueryInterfaceSettings(self._winusb_handle, 0, ctypes.byref(if_desc)):
+            return
+        for i in range(if_desc.bNumEndpoints):
+            pinfo = self._PIPE_INFO()
+            if self._winusb.WinUsb_QueryPipe(self._winusb_handle, 0, i, ctypes.byref(pinfo)):
+                if pinfo.PipeType == 2:  # UsbdPipeTypeBulk
+                    if pinfo.PipeId & 0x80:
+                        self._in_pipe = pinfo.PipeId
+                        if pinfo.MaximumPacketSize > 0:
+                            self._in_pkt_size = pinfo.MaximumPacketSize
+                    else:
+                        self._out_pipe = pinfo.PipeId
+
+    def _configure_pipes(self):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        one = ctypes.c_ubyte(1)
+        self._winusb.WinUsb_SetPipePolicy(
+            self._winusb_handle, self._in_pipe, self.RX_PIPE_POLICY_RAW_IO, 1, ctypes.byref(one)
+        )
+        self._winusb.WinUsb_SetPipePolicy(
+            self._winusb_handle, self._in_pipe, self.RX_PIPE_POLICY_AUTO_CLEAR_STALL, 1, ctypes.byref(one)
+        )
+        tx_timeout = wintypes.ULONG(1000)
+        self._winusb.WinUsb_SetPipePolicy(
+            self._winusb_handle, self._out_pipe, self.PIPE_POLICY_TRANSFER_TIMEOUT,
+            ctypes.sizeof(tx_timeout), ctypes.byref(tx_timeout),
+        )
+        self._winusb.WinUsb_FlushPipe(self._winusb_handle, self._in_pipe)
+
+    def _ctrl_out(self, req, val, idx):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        pkt = self._SETUP_PACKET(0x40, req, val & 0xFFFF, idx & 0xFFFF, 0)
+        xfer = wintypes.ULONG(0)
+        if not self._winusb.WinUsb_ControlTransfer(
+            self._winusb_handle, pkt, None, 0, ctypes.byref(xfer), None
+        ):
+            raise OSError("WinUSB control OUT 0x%02X failed (err %d)" % (req, ctypes.get_last_error()))
+
+    def _ctrl_in(self, req, val, idx, length):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        pkt = self._SETUP_PACKET(0xC0, req, val & 0xFFFF, idx & 0xFFFF, length)
+        buf = ctypes.create_string_buffer(length)
+        xfer = wintypes.ULONG(0)
+        if not self._winusb.WinUsb_ControlTransfer(
+            self._winusb_handle, pkt, buf, length, ctypes.byref(xfer), None
+        ):
+            raise OSError("WinUSB control IN 0x%02X failed (err %d)" % (req, ctypes.get_last_error()))
+        return buf.raw[:xfer.value]
+
+    def _ch340_init(self, baud):
+        self._ctrl_in(0x5F, 0x0000, 0x0000, 2)
+        self._ctrl_out(0xA1, 0x0000, 0x0000)
+        self._ctrl_out(0x9A, 0x1312, ch340_baud_divisor(baud))
+        self._ctrl_out(0x9A, 0x2518, 0x00C3)
+        self._ctrl_out(0x9A, 0x2727, 0x0000)
+        self._ctrl_out(0xA4, 0x00FF, 0x0000)  # DTR & RTS inactive (active-low)
+
+    @property
+    def baudrate(self):
+        return self._baud
+
+    @baudrate.setter
+    def baudrate(self, rate):
+        rate = int(rate)
+        if not self.is_open:
+            self._baud = rate
+            return
+        self._ctrl_out(0x9A, 0x1312, ch340_baud_divisor(rate))
+        self._baud = rate
+
+    def _reader_loop(self):
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        ERROR_IO_PENDING = 997
+        WAIT_OBJECT_0 = 0
+        INFINITE = 0xFFFFFFFF
+
+        pkt_len = self._in_pkt_size
+        slots = []
+        for _ in range(self.NUM_RX_SLOTS):
+            ev = self._k32.CreateEventW(None, True, False, None)
+            ov = self._OVERLAPPED()
+            ov.hEvent = ev
+            buf = ctypes.create_string_buffer(pkt_len)
+            slots.append((buf, ov, ev))
+
+        def submit(idx):
+            buf, ov, ev = slots[idx]
+            self._k32.ResetEvent(ev)
+            ov.Internal = 0
+            ov.InternalHigh = 0
+            ov.Offset = 0
+            ov.OffsetHigh = 0
+            xfer = wintypes.ULONG(0)
+            ok = self._winusb.WinUsb_ReadPipe(
+                self._winusb_handle, self._in_pipe, buf, pkt_len,
+                ctypes.byref(xfer), ctypes.byref(ov),
+            )
+            if ok:
+                self._k32.SetEvent(ev)
+                return True
+            err = ctypes.get_last_error()
+            if err == ERROR_IO_PENDING:
+                return True
+            return err
+
+        try:
+            for i in range(self.NUM_RX_SLOTS):
+                res = submit(i)
+                if res is not True:
+                    with self._rx_cond:
+                        self._rx_error = OSError("WinUSB ReadPipe submit failed (err %d)" % res)
+                        self._rx_cond.notify_all()
+                    return
+
+            head = 0
+            handles_type = wintypes.HANDLE * 2
+            while not self._closed:
+                buf, ov, ev = slots[head]
+                handles = handles_type(self._stop_event, ev)
+                wait_rc = self._k32.WaitForMultipleObjects(2, handles, False, INFINITE)
+                if wait_rc == WAIT_OBJECT_0 or self._closed:
+                    break
+                if wait_rc != WAIT_OBJECT_0 + 1:
+                    with self._rx_cond:
+                        self._rx_error = OSError("WinUSB wait failed (rc 0x%X)" % wait_rc)
+                        self._rx_cond.notify_all()
+                    break
+
+                xfer = wintypes.ULONG(0)
+                if not self._winusb.WinUsb_GetOverlappedResult(
+                    self._winusb_handle, ctypes.byref(ov), ctypes.byref(xfer), False
+                ):
+                    if self._closed:
+                        break
+                    err = ctypes.get_last_error()
+                    with self._rx_cond:
+                        self._rx_error = OSError("WinUSB RX error (err %d)" % err)
+                        self._rx_cond.notify_all()
+                    break
+
+                if xfer.value > 0:
+                    chunk = buf.raw[:xfer.value]
+                    with self._rx_cond:
+                        self._rx_buf.extend(chunk)
+                        self._rx_cond.notify_all()
+
+                res = submit(head)
+                if res is not True:
+                    if not self._closed:
+                        with self._rx_cond:
+                            self._rx_error = OSError("WinUSB ReadPipe resubmit failed (err %d)" % res)
+                            self._rx_cond.notify_all()
+                    break
+                head = (head + 1) % self.NUM_RX_SLOTS
+        finally:
+            if self._winusb_handle:
+                self._winusb.WinUsb_AbortPipe(self._winusb_handle, self._in_pipe)
+            if self._dev_handle:
+                self._k32.CancelIoEx(self._dev_handle, None)
+            for _, _, ev in slots:
+                if ev:
+                    self._k32.CloseHandle(ev)
+
+    @property
+    def in_waiting(self):
+        with self._rx_lock:
+            if self._rx_error is not None and not self._rx_buf:
+                raise self._rx_error
+            return len(self._rx_buf)
+
+    def wait_rx(self, timeout):
+        if timeout <= 0:
+            return self.in_waiting > 0
+        with self._rx_cond:
+            if self._rx_buf or self._rx_error is not None or self._closed:
+                return True
+            self._rx_cond.wait(timeout)
+            return bool(self._rx_buf)
+
+    def read(self, size=1):
+        if size <= 0:
+            return b""
+        deadline = None if self.timeout is None else (time.monotonic() + max(0.0, self.timeout))
+        with self._rx_cond:
+            while len(self._rx_buf) < size:
+                if self._rx_error is not None:
+                    if self._rx_buf:
+                        break
+                    raise self._rx_error
+                if self._closed:
+                    break
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._rx_cond.wait(rem)
+                else:
+                    self._rx_cond.wait(0.05)
+            n = min(size, len(self._rx_buf))
+            out = bytes(self._rx_buf[:n])
+            del self._rx_buf[:n]
+            return out
+
+    def write(self, data):
+        if not self.is_open:
+            raise OSError("WinUSB port is closed")
+        data = bytes(data)
+        if not data:
+            return 0
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        ERROR_IO_PENDING = 997
+        buf = ctypes.create_string_buffer(data, len(data))
+        ov = self._OVERLAPPED()
+        ov.hEvent = self._tx_event
+        self._k32.ResetEvent(self._tx_event)
+        xfer = wintypes.ULONG(0)
+        ok = self._winusb.WinUsb_WritePipe(
+            self._winusb_handle, self._out_pipe, buf, len(data),
+            ctypes.byref(xfer), ctypes.byref(ov),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            if err != ERROR_IO_PENDING:
+                raise OSError("WinUSB WritePipe failed (err %d)" % err)
+            if not self._winusb.WinUsb_GetOverlappedResult(
+                self._winusb_handle, ctypes.byref(ov), ctypes.byref(xfer), True
+            ):
+                raise OSError("WinUSB WritePipe result failed (err %d)" % ctypes.get_last_error())
+        return xfer.value
+
+    def flush(self):
+        pass
+
+    def reset_input_buffer(self):
+        with self._rx_lock:
+            self._rx_buf.clear()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.is_open = False
+        if self._stop_event:
+            self._k32.SetEvent(self._stop_event)
+        if self._winusb_handle:
+            try:
+                self._winusb.WinUsb_AbortPipe(self._winusb_handle, self._in_pipe)
+            except Exception:
+                pass
+        if self._dev_handle:
+            try:
+                self._k32.CancelIoEx(self._dev_handle, None)
+            except Exception:
+                pass
+        if self._reader_thread is not None and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=1.0)
+        if self._winusb_handle:
+            self._winusb.WinUsb_Free(self._winusb_handle)
+            self._winusb_handle = None
+        if self._dev_handle:
+            self._k32.CloseHandle(self._dev_handle)
+            self._dev_handle = None
+        if self._tx_event:
+            self._k32.CloseHandle(self._tx_event)
+            self._tx_event = None
+        if self._stop_event:
+            self._k32.CloseHandle(self._stop_event)
+            self._stop_event = None
+        with self._rx_cond:
+            self._rx_cond.notify_all()
+
+
 def _open_scope_once(port, baud, timeout, toggle_lines):
+    if is_winusb_port(port):
+        return WinUsbCh340Serial(baud=baud, timeout=timeout)
     ser = serial.Serial(None, baud, bytesize=8, parity="N", stopbits=1,
                         timeout=timeout)
     ser.port = port
@@ -2621,6 +3763,8 @@ SCOPE_HELLO_PAUSE = 1.0
 def looks_like_serial_port(port):
     if not port:
         return False
+    if is_winusb_port(port):
+        return True
     if port.startswith("/dev/") or port.startswith("\\\\."):
         return True
     if port.startswith(("cu.", "tty.")):
@@ -2645,6 +3789,8 @@ def scope_port_nodes(port):
 
 
 def wait_for_scope_port(port, poll=SCOPE_WAIT_POLL, drop=SCOPE_WAIT_DROP):
+    if is_winusb_port(port):
+        return None
     if not sys.stdin.isatty():
         return None
     nodes = scope_port_nodes(port)
@@ -2694,6 +3840,11 @@ def wait_for_scope_port(port, poll=SCOPE_WAIT_POLL, drop=SCOPE_WAIT_DROP):
 
 
 def open_scope_port(port, baud=SCOPE_BOOT_BAUD, timeout=10, toggle_lines=False, quiet=False):
+    if is_winusb_port(port):
+        try:
+            return WinUsbCh340Serial(baud=baud, timeout=timeout)
+        except serial_exceptions as e:
+            raise LinkError("cannot open WinUSB CH340 (%s)" % e)
     targets = [node for node in scope_port_nodes(port) if os.path.exists(node)]
     if not targets:
         targets = [port]
@@ -2717,7 +3868,8 @@ def close_quietly(ser):
             pass
 
 
-def open_scope_link(port, baud, hello_tries=None, hello_pause=None):
+def open_scope_link(port, baud, hello_tries=None, hello_pause=None,
+                    ack_window=DATA_ACK_WINDOW_DEFAULT):
     tries = max(1, SCOPE_HELLO_TRIES if hello_tries is None else hello_tries)
     pause = SCOPE_HELLO_PAUSE if hello_pause is None else hello_pause
     ser = None
@@ -2730,7 +3882,7 @@ def open_scope_link(port, baud, hello_tries=None, hello_pause=None):
             else:
                 for attempt in range(tries):
                     try:
-                        link, rate, info = open_link(ser, baud)
+                        link, rate, info = open_link(ser, baud, ack_window=ack_window)
                     except LinkError as e:
                         reason = str(e)
                         if attempt + 1 == tries:
@@ -2750,7 +3902,7 @@ def open_scope_link(port, baud, hello_tries=None, hello_pause=None):
             raise BackupError(BACKUP_NO_PORT, "canceled")
 
 
-def try_scope_link(port, baud):
+def try_scope_link(port, baud, ack_window=DATA_ACK_WINDOW_DEFAULT):
     try:
         ser = open_scope_port(port, quiet=True)
     except serial_exceptions + (LinkError,):
@@ -2758,7 +3910,7 @@ def try_scope_link(port, baud):
     try:
         for attempt in range(SCOPE_HELLO_TRIES):
             try:
-                link, rate, _info = open_link(ser, baud)
+                link, rate, _info = open_link(ser, baud, ack_window=ack_window)
             except (LinkError, FrameTimeout, ScopeError) as e:
                 if attempt + 1 == SCOPE_HELLO_TRIES:
                     raise e
@@ -3149,6 +4301,10 @@ def choose_serial_port(infos, prompt="Port to flash"):
 
 
 def resolve_flash_port(args):
+    if args.port and is_winusb_port(args.port):
+        if not _winusb_find_ch340_paths():
+            raise FlashError(FLASH_NO_PORT, "WinUSB CH340 device not found, hold power button and retry.")
+        return WINUSB_PORT
     infos = list_serial_ports()
     if args.port:
         wanted = normalize_scope_port(args.port.strip())
@@ -3659,7 +4815,8 @@ def run_backup(args):
     out_path = backup_path() if args.backup is BACKUP_DEFAULT else args.backup
     addr, length = PERSIST_BASE, PERSIST_LIMIT - PERSIST_BASE
 
-    ser, link, rate, info = open_scope_link(args.source, args.baud)
+    ser, link, rate, info = open_scope_link(args.source, args.baud,
+                                            ack_window=args.ack_window)
     try:
         caps = info["caps"]
         if not (caps & CAP_FLASH):
@@ -3699,11 +4856,23 @@ def window_arg(value):
     return start, count
 
 
+def ack_window_arg(value):
+    try:
+        w = int(value, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError("ack-window must be an integer 1-%d" % DATA_ACK_WINDOW_MAX)
+    if not 1 <= w <= DATA_ACK_WINDOW_MAX:
+        raise argparse.ArgumentTypeError("ack-window must be 1-%d (got %d)" % (DATA_ACK_WINDOW_MAX, w))
+    return w
+
+
 def main():
     parser = argparse.ArgumentParser(description="Waveform/Screenshot Capture + Flashing for Zeeweii scopes")
     parser.add_argument("source", nargs="?", help="Serial port, saved waveform .bin file/directory, .fls firmware to flash")
     parser.add_argument("--port", nargs="?", const=PORT_LIST, default=None, metavar="PORT", help="Scope serial port, leave blank to list valid ports")
+    parser.add_argument("--usb", action="store_true", help="Connect directly to CH340 via Windows WinUSB driver (no COM port needed)")
     parser.add_argument("--baud", type=baud_arg, default=None, help="Serial port baud rate 115200-2M (default 1M)")
+    parser.add_argument("--ack-window", type=ack_window_arg, default=DATA_ACK_WINDOW_DEFAULT, metavar="1-4", help="Sliding-window DATA_ACK size 1-4 (default 2; 1 disables pipelining)")
     parser.add_argument("--output", default=DEFAULT_OUTPUT, help="Output filename prefix")
     parser.add_argument("--sidecar", action="store_true", help="Write .txt/.csv data files")
     parser.add_argument("--width", type=int, default=1650, help="Output image width in pixels (default 1650)")
@@ -3722,6 +4891,16 @@ def main():
     parser.add_argument("--dso2512g_v2", action="store_true", help="DSO2512G v2.x firmware")
     parser.add_argument("--debug", action="store_true", help="Display debug output")
     args = parser.parse_args()
+
+    if args.usb:
+        if args.port is not None:
+            parser.error("cannot combine --usb and --port")
+        if args.source is not None and is_flash_container(args.source):
+            args.port = WINUSB_PORT
+        elif args.source is None:
+            args.source = WINUSB_PORT
+        else:
+            parser.error("--usb cannot be combined with source %r (except a .fls firmware file)" % args.source)
 
     preset = None
     if len(sys.argv) == 1:
@@ -3842,6 +5021,12 @@ def main():
                                 base_name = f"{args.output}_{base_name}"
                             if args.datetime: base_name += f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                             lcd_process_screenshot_buffer(buffer, base_name)
+                        elif buffer[:8] == ENVELOPE_MAGIC:
+                            print(f"\nProcessing:       {fname}")
+                            if args.output != DEFAULT_OUTPUT:
+                                base_name = f"{args.output}_{base_name}"
+                            if args.datetime: base_name += f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                            envelope_process_buffer(buffer, base_name, args)
                         elif size == 2048:
                             print(f"\nProcessing:       {fname}")
                             if args.output == DEFAULT_OUTPUT: filename = base_name
@@ -3871,6 +5056,9 @@ def main():
                          else EXIT_FAIL)
             if buffer[:8] == LCD_SCREENSHOT_MAGIC:
                 lcd_process_screenshot_buffer(buffer, base_name)
+                sys.exit(EXIT_OK)
+            if buffer[:8] == ENVELOPE_MAGIC:
+                envelope_process_buffer(buffer, base_name, args)
                 sys.exit(EXIT_OK)
             if not (2034 <= size <= 2048):
                 print(f"Error: Invalid file size ({size} bytes, expected 2048).")
@@ -3946,7 +5134,7 @@ def main():
             while link is None:
                 clear_status()
                 try:
-                    link, active_baud, _ = open_link(ser, args.baud)
+                    link, active_baud, _ = open_link(ser, args.baud, ack_window=args.ack_window)
                     break
                 except serial_exceptions:
                     if ser:
@@ -3964,9 +5152,11 @@ def main():
                 continue
             baud_text = baud_label(active_baud)
             print(f"\nZeeweii DSO3D12 connected. ({baud_text} baud)")
-            print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, or open a saved screenshot to download ('q' to quit):")
+            print("Press 'c' for live waveform, 'e' for fast envelope, 'l' for LCD screenshot, 'd' for DMM reading, or open a saved screenshot ('q' to quit):")
             lcd_screenshot_pending = False
             fpga_capture_pending = False
+            envelope_pending = False
+            dmm_read_pending = False
             push_buf = bytearray()
             push_last_rx = time.monotonic()
             push_notified = False
@@ -3980,12 +5170,16 @@ def main():
                                     raise KeyboardInterrupt
                                 elif key.lower() == "c":
                                     fpga_capture_pending = True
+                                elif key.lower() == "e":
+                                    envelope_pending = True
                                 elif key.lower() == "l":
                                     lcd_screenshot_pending = True
+                                elif key.lower() == "d":
+                                    dmm_read_pending = True
                                 elif key.lower() == "q":
                                     raise KeyboardInterrupt
                                 else:
-                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, or open a saved screenshot to download ('q' to quit):")
+                                    print("Press 'c' for live waveform, 'e' for fast envelope, 'l' for LCD screenshot, 'd' for DMM reading, or open a saved screenshot ('q' to quit):")
                         else:
                             try:
                                 ready, _, _ = select.select([sys.stdin], [], [], 0)
@@ -4006,10 +5200,14 @@ def main():
                                     raise KeyboardInterrupt
                                 elif cmd in ("c", "capture", "waveform"):
                                     fpga_capture_pending = True
+                                elif cmd in ("e", "env", "envelope"):
+                                    envelope_pending = True
                                 elif cmd in ("l", "lcd", "screenshot"):
                                     lcd_screenshot_pending = True
+                                elif cmd in ("d", "dmm"):
+                                    dmm_read_pending = True
                                 else:
-                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, or open a saved screenshot to download ('q' to quit):")
+                                    print("Press 'c' for live waveform, 'e' for fast envelope, 'l' for LCD screenshot, 'd' for DMM reading, or open a saved screenshot ('q' to quit):")
                     if ser.in_waiting:
                         chunk = ser.read(ser.in_waiting)
                         if chunk:
@@ -4036,6 +5234,14 @@ def main():
                             except Exception as e:
                                 print(f"Push data error: {e}")
                     line_idle = (not push_buf and not ser.in_waiting and time.monotonic() - push_last_rx >= PUSH_IDLE)
+                    if dmm_read_pending and line_idle:
+                        dmm_read_pending = False
+                        try: dmm_capture_reading(link, args.debug)
+                        except serial_exceptions: raise
+                        except (LinkError, FrameTimeout, ScopeError) as e:
+                            print(f"DMM reading failed: {e}")
+                        except Exception as e:
+                            print(f"DMM reading failed: {e}")
                     if lcd_screenshot_pending and line_idle:
                         lcd_screenshot_pending = False
                         try: lcd_capture_screenshot(link, output_prefix(args, LCD_SCREENSHOT_PREFIX), args.debug)
@@ -4044,6 +5250,15 @@ def main():
                             print(f"Screenshot failed: {e}")
                         except Exception as e:
                             print(f"Screenshot failed: {e}")
+                    if envelope_pending and line_idle:
+                        envelope_pending = False
+                        prefix = output_prefix(args, ENVELOPE_PREFIX)
+                        try: envelope_capture_request(link, prefix, args)
+                        except serial_exceptions: raise
+                        except (LinkError, FrameTimeout, ScopeError, EnvelopeError) as e:
+                            print(f"Envelope capture failed: {e}")
+                        except Exception as e:
+                            print(f"Envelope capture failed: {e}")
                     if fpga_capture_pending and line_idle:
                         fpga_capture_pending = False
                         prefix = output_prefix(args, FPGA_CAPTURE_PREFIX)
