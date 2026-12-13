@@ -252,6 +252,7 @@ address,name,type
 0x20002f74,settings_flash_buffer,Label
 0x200033a4,screenshot_index_buffer,Label
 0x20003428,screenshot_count,Label
+0x20003438,screenshot_browser_view_mode,Label
 0x2000343c,screenshot_image_buffer,Label
 0x20003568,screenshot_image_buffer[300],Label
 0x20003694,screenshot_image_buffer[600],Label
@@ -386,6 +387,7 @@ address,name,type
 0x2000a0c4,ui_element_arrow_T_down+8,Label
 0x2000a0c8,ui_element_arrow_T_down+0xc,Label
 0x2000a0ca,ui_element_arrow_T_down+0xe,Label
+0x2000a1c0,scope_menu_selection,Label
 0x2000a280,pxCurrentTCB,Label
 0x2000a284,pxReadyTasksLists,Label
 0x2000a288,pxReadyTasksLists[0].pxIndex,Label
@@ -420,6 +422,7 @@ address,name,type
 0x20011dfc,buffer300_a_2,Label
 0x20015894,buffer300_a_3,Label
 0x20019ca0,scope_render_record_ch1,Label
+0x2001a158,screenshot_viewer_copy_state,Label
 0x2001a15c,scope_render_record_ch2,Label
 0x2001a618,ch2_DAT_2001a618,Label
 0x2001af78,scope_acq_destination_ch2,Label

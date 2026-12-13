@@ -28,7 +28,6 @@ Usage: verify_identity.py --stock <stock payload> --built <built payload>
 """
 
 import argparse
-import hashlib
 import struct
 import sys
 from pathlib import Path
@@ -169,8 +168,6 @@ def main(argv=None):
           "functions" % (len(changed_vectors), len(retargets)))
     print("verify  %d differing byte(s), every one explained; all other stock "
           "bytes identical" % total)
-    print("verify  sha256 %s" % hashlib.sha256(
-        Path(args.built).read_bytes()).hexdigest())
     return 0
 
 

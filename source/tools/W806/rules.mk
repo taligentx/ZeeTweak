@@ -2,26 +2,6 @@
 
 subdir_path := $(subst $(abspath $(TOP_DIR))/,,$(shell pwd))
 
-# Force a full relink on a build goal so the .fls is regenerated even when the
-# ELF is up to date.  Only the top-level make may do this: the recursive makes
-# run from .subdirs have no goals of their own, so without the subdir_path guard
-# they match the empty-goal case and delete the ELF out from under the link.
-ifeq ($(subdir_path),)
-ifeq ($(FIRMWARE_ELF),$(wildcard $(FIRMWARE_ELF)))
-ifeq ($(MAKECMDGOALS),)
-$(shell $(RM) -rf $(FIRMWARE_ELF))
-else ifeq ($(MAKECMDGOALS),all)
-$(shell $(RM) -rf $(FIRMWARE_ELF))
-else ifeq ($(MAKECMDGOALS),image)
-$(shell $(RM) -rf $(FIRMWARE_ELF))
-else ifeq ($(MAKECMDGOALS),flash)
-$(shell $(RM) -rf $(FIRMWARE_ELF))
-else ifeq ($(MAKECMDGOALS),run)
-$(shell $(RM) -rf $(FIRMWARE_ELF))
-endif
-endif
-endif
-
 CSRCS ?= $(wildcard *.c)
 CPPSRCS ?= $(wildcard *.cpp)
 ASRCS ?= $(wildcard *.S)
@@ -75,22 +55,26 @@ $(WM_TOOL): $(SDK_TOOLS)/wm_tool.c
 	@echo "HOSTCC   $(notdir $@)"
 	@$(HOSTCC) $< -lpthread -o $@
 
+# The vendor tool reports "generate normal image completed." for every image it
+# packs; the secboot pack is quiet so the log shows the message once, named by
+# the SECBOOT line instead.  verify_image.py then checks the packed .fls before
+# it replaces the previous one, so a failed check leaves the last good build.
 $(BINODIR)/%.bin: $(IMAGEODIR)/%.elf $(WM_TOOL)
 	@mkdir -p $(FIRMWAREDIR)
 	$(OBJCOPY) -O binary $(FIRMWARE_ELF) $(FIRMWARE_BIN)
 	@$(WM_TOOL) -b $(FIRMWARE_BIN) -fc 0 -it $(IMG_TYPE) -ih $(IMG_HEADER) -ra $(RUN_ADDRESS) -ua $(UPD_ADDRESS) -nh 0 -un 0 -vs "$(FIRMWARE_VERSION_STR)" -o $(FIRMWARE_OUT)
-	@$(WM_TOOL) -b  $(SEC_BOOT_BIN) -fc 0 -it 0 -ih $(SECBOOT_HEADER_POS) -ra $(SECBOOT_ADDRESS_POS) -ua $(UPD_ADDRESS) -nh $(IMG_HEADER) -un 0 -o $(SEC_BOOT_IMG)
-	@$(PYTHON) $(SDK_TOOLS)/verify_image.py \
-	    --secboot-bin $(SEC_BOOT_BIN) \
-	    --secboot-img $(SEC_BOOT)
-	@cat $(SEC_BOOT) $(FIRMWARE_IMG) > $(FIRMWARE_FLS)
+	@echo "SECBOOT  $(notdir $(SEC_BOOT))"
+	@out=$$($(WM_TOOL) -b $(SEC_BOOT_BIN) -fc 0 -it 0 -ih $(SECBOOT_HEADER_POS) -ra $(SECBOOT_ADDRESS_POS) -ua $(UPD_ADDRESS) -nh $(IMG_HEADER) -un 0 -o $(SEC_BOOT_IMG)) || { printf '%s\n' "$$out"; exit 1; }
+	@cat $(SEC_BOOT) $(FIRMWARE_IMG) > $(FIRMWARE_FLS).tmp
 	@$(PYTHON) $(SDK_TOOLS)/verify_image.py \
 	    --secboot-bin $(SEC_BOOT_BIN) \
 	    --secboot-img $(SEC_BOOT) \
-	    --fls $(FIRMWARE_FLS) \
+	    --fls $(FIRMWARE_FLS).tmp \
 	    --app-bin $(FIRMWARE_BIN) \
 	    --run-address $(RUN_ADDRESS) \
-	    --version-string "$(FIRMWARE_VERSION_STR)"
+	    --version-string "$(FIRMWARE_VERSION_STR)" \
+	    || { rm -f $(FIRMWARE_FLS).tmp; exit 1; }
+	@mv -f $(FIRMWARE_FLS).tmp $(FIRMWARE_FLS)
 
 all: .subdirs $(OBJS) $(OLIBS) $(OIMAGES) $(OBINS)
 

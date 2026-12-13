@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 '''
-ZeeTweak 5.01 - Transfer and process data for Zeeweii oscilloscopes.
+ZeeTweak 5.1 - Transfer and process data for Zeeweii oscilloscopes.
 
 https://github.com/taligentx/ZeeTweak
 
@@ -31,6 +31,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 import matplotlib.patheffects as pe
 from matplotlib.colors import to_rgb
+from matplotlib.path import Path
 from matplotlib.offsetbox import TextArea, HPacker, AnnotationBbox
 import csv
 import contextlib
@@ -51,12 +52,16 @@ import json
 VDIV_BASE_X1 = {13:10000000, 12:5000000, 11:2000000, 10:1000000, 9:500000, 8:200000, 7:100000, 6:50000, 5:20000, 4:10000, 3:5000, 2:2000, 1:1000}
 TIMEBASE_LABELS = {
     0:"1ns", 1:"2ns", 2:"5ns", 3:"10ns", 4:"20ns", 5:"50ns", 6:"100ns",
-    7:"200ns", 8:"500ns", 9:"1us", 10:"2us", 11:"5us", 12:"10us", 13:"20us",
-    14:"50us", 15:"100us", 16:"200us", 17:"500us", 18:"1ms", 19:"2ms", 20:"5ms",
+    7:"200ns", 8:"500ns", 9:"1µs", 10:"2µs", 11:"5µs", 12:"10µs", 13:"20µs",
+    14:"50µs", 15:"100µs", 16:"200µs", 17:"500µs", 18:"1ms", 19:"2ms", 20:"5ms",
     21:"10ms", 22:"20ms", 23:"50ms", 24:"100ms", 25:"200ms", 26:"500ms",
     27:"1s", 28:"2s", 29:"5s", 30:"10s"
 }
 PROBE_LABELS = {0:"x1", 1:"x10", 2:"x100"}
+CH_LABEL_FS = 14
+SMALL_CAPS_SCALE = 0.90
+DATA_BG = "#1c1c1c"
+APP_BG = "#0a0a0a"
 RUN_STATES  = {0:"Stop", 1:"Run", 2:"Wait"}
 MEASUREMENT_FLAGS = {
     0: ("Freq", 11, "F"),
@@ -64,14 +69,14 @@ MEASUREMENT_FLAGS = {
     2: ("Avg", 6, "V"),
     3: ("RMS", 7, "V"),
     4: ("Amp", 1, "V"),
-    5: ("+Duty", 12, "D"),
+    8: ("T", 10, "T"),
     6: ("+T", 8, "T"),
     7: ("-T", 9, "T"),
-    8: ("T", 10, "T"),
     9: ("Max", 4, "V"),
     10: ("Min", 5, "V"),
     11: ("Top", 2, "V"),
     12: ("Base", 3, "V"),
+    5: ("+Duty", 12, "D"),
     13: ("-Duty", 13, "D")
 }
 SELECTED_MEASUREMENTS = {label[0].lower(): idx for idx, label in MEASUREMENT_FLAGS.items()}
@@ -86,10 +91,10 @@ DATA_DSO3D12 = {
     1212: ("HW Buffer Wrap Val?", 4, False),        # Sets to 0x10000, 0x8000, 0x4000, 0
     1216: ("Timebase Index", 1, False),             # 2=5ns...30=10s
     1220: ("Timebase Value (ns/div)", 8, False),
-    1228: ("Horiz Trigger Delay (ps)", 8, True),    # Trigger position in the record; pre = rec/2 + delay*fs
+    1228: ("Horiz Trigger Delay (ps)", 8, True),    # Trigger position in the record
     1236: ("View Scroll Offset (ps)", 8, True),     # Stopped-view pan only; negative moves waveform right
-    1244: ("Fetch Start Offset (samples)", 4, True), # clamp(winaddr/1000, -post, pre); cursor - this = read start
-    1248: ("Window Address Offset (1/1000 smp)", 8, True), # (6*tb_ps + delay - scroll) * fs / 1e9
+    1244: ("Fetch Start Offset (samples)", 4, True),
+    1248: ("Window Address Offset (1/1000 smp)", 8, True),
     1256: ("Trigger Source", 1, False),             # 0=Ch1, 1=Ch2
     1257: ("Trigger Mode", 1, False),               # 0=Auto, 1=Normal
     1258: ("Trigger Edge", 1, False),               # 0=Rise, 1=Fall
@@ -123,8 +128,8 @@ DATA_DSO3D12 = {
     1380: ("CH2 Vert Offset Buffer (uV)", 8, True),
     1388: ("CH2 Vert Scroll Offset", 4, False),
     1392: ("Sample Rate (Meas)", 8, False),         # Measurements/display sample rate
-    1400: ("Pre-Trigger Samples", 4, False),        # rec/2 + delay*fs, clamped to [0, rec]
-    1404: ("Post-Trigger Samples", 4, False),       # record length - pre-trigger
+    1400: ("Pre-Trigger Samples", 4, False),
+    1404: ("Post-Trigger Samples", 4, False),
     1408: ("Display Start Column", 2, False),
     1410: ("Display End Column", 2, False),
     1412: ("0x2001ddb4", 4, False),
@@ -511,9 +516,9 @@ def format_time_val(seconds):
         return f"{ns:.2f}ns"
     if val < 999.5e-6:
         us = val * 1e6
-        if us >= 100: return f"{us:.0f}us"
-        if us >= 10: return f"{us:.1f}us"
-        return f"{us:.2f}us"
+        if us >= 100: return f"{us:.0f}µs"
+        if us >= 10: return f"{us:.1f}µs"
+        return f"{us:.2f}µs"
     if val < 0.9995:
         ms = val * 1e3
         if ms >= 100: return f"{ms:.0f}ms"
@@ -560,7 +565,7 @@ def format_delay_val(seconds):
     val = abs(seconds)
     if val == 0: return "0.00s"
     if val < 999.95e-9: return f"{seconds * 1e9:.1f}ns"
-    if val < 999.9995e-6: return f"{seconds * 1e6:.3f}us"
+    if val < 999.9995e-6: return f"{seconds * 1e6:.3f}µs"
     if val < 0.9999995: return f"{seconds * 1e3:.3f}ms"
     return f"{seconds:.3f}s"
 
@@ -696,8 +701,8 @@ def parse_active_measurements_list(data, offset, flag_offset, probe_mode=0, forc
 
 def apply_plot_style():
     plt.rcParams.update({
-        "figure.facecolor": "black",
-        "axes.facecolor": "black",
+        "figure.facecolor": APP_BG,
+        "axes.facecolor": APP_BG,
         "axes.edgecolor": "#444444",
         "axes.linewidth": 1,
         "axes.grid": False,
@@ -706,30 +711,162 @@ def apply_plot_style():
         "font.size": 12,
         "xtick.color": "#AAAAAA",
         "ytick.color": "#AAAAAA",
-        "savefig.facecolor": "black",
-        "savefig.edgecolor": "black"
+        "savefig.facecolor": APP_BG,
+        "savefig.edgecolor": APP_BG
     })
 
 
-def draw_measurement_column(ax, x, y_top, ch_number, color, meas_list, enabled):
-    header_w = 46
-    header_h = 12
-    if enabled:
-        rect = patches.FancyBboxPatch((x, y_top - header_h), header_w, header_h, boxstyle="round,pad=1", fc=color, ec="none")
-        ax.add_patch(rect)
-        ax.text(x + header_w / 2, y_top - header_h / 2 - 1, f"CH{ch_number}", ha="center", va="center", color="#1C1C1C", fontsize=14, fontweight="bold")
-        y_cursor = y_top - header_h - 5
-        line_spacing = 14
-        label_x = x
-        value_x = x + 20
-        for label, val in meas_list:
-            ax.text(label_x, y_cursor, f"{label}", ha="left", va="top", color="#AAAAAA", fontsize=11, fontfamily="monospace")
-            ax.text(value_x, y_cursor, f"{val}", ha="left", va="top", color="white", fontsize=11, fontweight="bold")
-            y_cursor -= line_spacing
+def rounded_box_path(x0, y0, w, h, r_x, r_y):
+    k = 0.5522847498307936
+    x1, y1 = x0 + w, y0 + h
+    cx0, cx1 = x0 + r_x, x1 - r_x
+    cy0, cy1 = y0 + r_y, y1 - r_y
+    verts = [
+        (cx0, y0), (cx1, y0),
+        (cx1 + k * r_x, y0), (x1, cy0 - k * r_y), (x1, cy0),
+        (x1, cy1),
+        (x1, cy1 + k * r_y), (cx1 + k * r_x, y1), (cx1, y1),
+        (cx0, y1),
+        (cx0 - k * r_x, y1), (x0, cy1 + k * r_y), (x0, cy1),
+        (x0, cy0),
+        (x0, cy0 - k * r_y), (cx0 - k * r_x, y0), (cx0, y0),
+        (cx0, y0),
+    ]
+    codes = [
+        Path.MOVETO, Path.LINETO,
+        Path.CURVE4, Path.CURVE4, Path.CURVE4,
+        Path.LINETO,
+        Path.CURVE4, Path.CURVE4, Path.CURVE4,
+        Path.LINETO,
+        Path.CURVE4, Path.CURVE4, Path.CURVE4,
+        Path.LINETO,
+        Path.CURVE4, Path.CURVE4, Path.CURVE4,
+        Path.CLOSEPOLY,
+    ]
+    return Path(verts, codes)
+
+
+def small_caps_areas(text, fontsize, color="white", weight="bold"):
+    if not text:
+        return []
+    head, tail = text[0], text[1:].upper()
+    areas = [TextArea(head, textprops=dict(color=color, fontsize=fontsize, fontweight=weight))]
+    if tail:
+        areas.append(TextArea(tail, textprops=dict(color=color, fontsize=fontsize * SMALL_CAPS_SCALE, fontweight=weight)))
+    return areas
+
+
+def draw_measurement_box(ax, y_top, meas_c1, meas_c2, ch1_color, ch2_color, ch2_enabled):
+    lists = [meas_c1, meas_c2]
+    enabled = [True, bool(ch2_enabled)]
+    show = [bool(meas_c1), bool(meas_c2)]
+    if not any(show):
+        return
+    colors = [ch1_color, ch2_color]
+    rows = max([len(lst) for lst, en, sh in zip(lists, enabled, show) if en and sh] + [0])
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    pos = ax.get_position()
+    fig_w, fig_h = ax.figure.get_size_inches()
+    x_unit_in = pos.width * fig_w / (xlim[1] - xlim[0])
+    y_unit_in = pos.height * fig_h / (ylim[1] - ylim[0])
+    corner_in = 0.075  # same corner radius as the bottom-bar boxes
+    r_x, r_y = corner_in / x_unit_in, corner_in / y_unit_in
+    edge_lw = 1.0
+    pad_x = (edge_lw / 144.0) / x_unit_in
+    pad_y = (edge_lw / 144.0) / y_unit_in
+    header_h = 0.20 / y_unit_in
+    label_dy = 0.02 / y_unit_in
+    header_fs = 12
+    row_gap = 5.0
+    line_spacing = 13.0
+    meas_fs = 10.5
+    label_gap = 2.0
+    side_pad = 2.0
+    bx0, bx1 = 0.0, 100.0
+    by1 = y_top
+    if rows:
+        last_top = by1 - header_h - row_gap - (rows - 1) * line_spacing
+        by0 = last_top - 12.0
     else:
-        rect = patches.FancyBboxPatch((x, y_top - header_h), header_w, header_h, boxstyle="round,pad=1", fc="#555555", ec="none")
-        ax.add_patch(rect)
-        ax.text(x + header_w / 2, y_top - header_h / 2 - 1, f"CH{ch_number}", ha="center", va="center", color="#333333", fontsize=14, fontweight="bold")
+        by0 = by1 - header_h - 6.0
+    path = rounded_box_path(bx0 + pad_x, by0 + pad_y,
+                            (bx1 - bx0) - 2 * pad_x, (by1 - by0) - 2 * pad_y,
+                            r_x - pad_x, r_y - pad_y)
+    outer_path = rounded_box_path(bx0, by0, bx1 - bx0, by1 - by0, r_x, r_y)
+    fill = patches.PathPatch(path, fc=DATA_BG, ec="none", lw=0, zorder=2)
+    fill.set_clip_on(False)
+    ax.add_patch(fill)
+    renderer = ax.figure.canvas.get_renderer()
+
+
+    def text_size(text, fontsize, weight="normal", family=None):
+        kw = dict(fontsize=fontsize, fontweight=weight)
+        if family:
+            kw["fontfamily"] = family
+        t = ax.text(0, 0, text, **kw)
+        bb = t.get_window_extent(renderer=renderer).transformed(ax.transData.inverted())
+        t.remove()
+        return bb.width, bb.height
+
+    # Channel labels: top row split into full-width colored halves, titles centered.
+    split = (bx0 + bx1) / 2.0
+    overlap = 0.1
+    for idx, (lst, en, sh, col) in enumerate(zip(lists, enabled, show, colors)):
+        if not sh:
+            continue
+        cell_x0, cell_x1 = ((bx0, split + overlap) if idx == 0 else (split - overlap, bx1))
+        cell = patches.Rectangle((cell_x0, by1 - header_h), cell_x1 - cell_x0, header_h, fc=col if en else "#555555", ec="none", zorder=3)
+        cell.set_clip_path(outer_path, ax.transData)
+        ax.add_patch(cell)
+        center_x = (bx0 + split) / 2.0 if idx == 0 else (split + bx1) / 2.0
+        ax.text(center_x, by1 - header_h / 2.0 - label_dy, f"CH{idx + 1}",
+                ha="center", va="center", color="#1C1C1C" if en else "#333333",
+                fontsize=header_fs, fontweight="bold", zorder=4)
+    # Border only below the colored header (no grey line around the channel labels).
+    px0, px1 = bx0 + pad_x, bx1 - pad_x
+    py0 = by0 + pad_y
+    prx, pry = r_x - pad_x, r_y - pad_y
+    header_y = by1 - header_h
+    k = 0.5522847498307936
+    bverts = [
+        (px0, header_y),
+        (px0, py0 + pry),
+        (px0, py0 + pry - k * pry), (px0 + prx - k * prx, py0), (px0 + prx, py0),
+        (px1 - prx, py0),
+        (px1 - prx + k * prx, py0), (px1, py0 + pry - k * pry), (px1, py0 + pry),
+        (px1, header_y),
+    ]
+    bcodes = [Path.MOVETO, Path.LINETO,
+              Path.CURVE4, Path.CURVE4, Path.CURVE4,
+              Path.LINETO,
+              Path.CURVE4, Path.CURVE4, Path.CURVE4,
+              Path.LINETO]
+    border = patches.PathPatch(Path(bverts, bcodes), fc="none", ec="#444444", lw=edge_lw, zorder=5)
+    border.set_clip_on(False)
+    ax.add_patch(border)
+
+    label_w = value_w = 0.0
+    for lst, sh in zip(lists, show):
+        if not sh:
+            continue
+        for label, val in lst:
+            lw, _ = text_size(label, meas_fs, "normal", "monospace")
+            vw, _ = text_size(val, meas_fs, "bold")
+            label_w, value_w = max(label_w, lw), max(value_w, vw)
+    if label_w or value_w:
+        col_w = label_w + label_gap + value_w
+        cols = [side_pad, bx1 - side_pad - col_w]
+        val_dx = label_w + label_gap
+        y = by1 - header_h - row_gap
+        for i in range(rows):
+            for c, (lst, en, sh) in enumerate(zip(lists, enabled, show)):
+                if not (sh and en) or i >= len(lst):
+                    continue
+                label, val = lst[i]
+                ax.text(cols[c], y, label, ha="left", va="top", color="#AAAAAA", fontsize=meas_fs, fontfamily="monospace", zorder=4)
+                ax.text(cols[c] + val_dx, y, val, ha="left", va="top", color="white", fontsize=meas_fs, fontweight="bold", zorder=4)
+            y -= line_spacing
+
 
 def save_csv(buf, filename, state):
     tb_ns = state.get("Timebase Value (ns/div)", 1000)
@@ -810,8 +947,7 @@ def save_capture_csv(filename, info, state, ch1, ch2, start, count, frac):
     print(f"Saved CSV:        {csv_filename}")
 
 
-def write_scope_text(buf, filename, state, config=None, title_text=None,
-                     debug=False, write_file=True):
+def write_scope_text(buf, filename, state, config=None, title_text=None, debug=False, write_file=True):
     cfg = config or data_config
     t_str = f_str = None
     ch_prefix = None
@@ -953,42 +1089,31 @@ def process_capture(buf, filename, args):
     if sidecar:
         save_csv(buf, filename, state)
 
-    disp = write_scope_text(buf, filename, state, data_config, title_text,
-                            args.debug, write_file=sidecar)
+    disp = write_scope_text(buf, filename, state, data_config, title_text, args.debug, write_file=sidecar)
     write_scope_image(buf, state, args, filename, title_text, disp)
 
 
 def draw_wave(ax, x, lo, hi, color, zorder, layer=None, label=None):
     if layer is not None:
         if layer.get("density") is None:
-            ax.plot(layer["x"], layer["p50"], color=color, lw=2.0,
-                    solid_capstyle="round", solid_joinstyle="round",
-                    zorder=zorder + 0.5, clip_on=True)
+            ax.plot(layer["x"], layer["p50"], color=color, lw=2.0, solid_capstyle="round", solid_joinstyle="round", zorder=zorder + 0.5, clip_on=True)
             return
         rgba = np.zeros(layer["density"].shape + (4,), dtype=float)
         rgba[..., :3] = to_rgb(color)
         rgba[..., 3] = layer["density"]
-        ax.imshow(rgba, extent=layer["extent"], origin="lower",
-                  interpolation="bilinear", aspect=1.0,
-                  zorder=zorder - 0.6, clip_on=True)
-        ax.fill_between(layer["x"], layer["p05"], layer["p95"], color=color,
-                        alpha=0.10, linewidth=0, zorder=zorder, clip_on=True)
-        ax.fill_between(layer["x"], layer["p25"], layer["p75"], color=color,
-                        alpha=0.28, linewidth=0, zorder=zorder, clip_on=True)
-        ax.plot(layer["x"], layer["p50"], color=color, lw=1.1,
-                zorder=zorder + 0.5, clip_on=True)
-        ax.plot(layer["x"], layer["lo"], color=color, lw=0.3, alpha=0.7,
-                zorder=zorder, clip_on=True)
-        ax.plot(layer["x"], layer["hi"], color=color, lw=0.3, alpha=0.7,
-                zorder=zorder, clip_on=True)
+        ax.imshow(rgba, extent=layer["extent"], origin="lower", interpolation="bilinear", aspect=1.0, zorder=zorder - 0.6, clip_on=True)
+        ax.fill_between(layer["x"], layer["p05"], layer["p95"], color=color, alpha=0.10, linewidth=0, zorder=zorder, clip_on=True)
+        ax.fill_between(layer["x"], layer["p25"], layer["p75"], color=color, alpha=0.28, linewidth=0, zorder=zorder, clip_on=True)
+        ax.plot(layer["x"], layer["p50"], color=color, lw=1.1, zorder=zorder + 0.5, clip_on=True)
+        ax.plot(layer["x"], layer["lo"], color=color, lw=0.3, alpha=0.7, zorder=zorder, clip_on=True)
+        ax.plot(layer["x"], layer["hi"], color=color, lw=0.3, alpha=0.7, zorder=zorder, clip_on=True)
         return
     ax.fill_between(x, lo, hi, color=color, alpha=0.5, label=label, zorder=zorder, clip_on=True)
     ax.plot(x, lo, color=color, lw=0.5, zorder=zorder, clip_on=True)
     ax.plot(x, hi, color=color, lw=0.5, zorder=zorder, clip_on=True)
 
 
-def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
-                      layers=None, window=None):
+def write_scope_image(buf, state, args, filename, title_text, disp, config=None, layers=None, window=None):
     cfg = config or data_config
     run_str = disp["run_str"]
     c1_vdiv, c1_cpl, c1_prb = disp["c1_vdiv"], disp["c1_cpl"], disp["c1_prb"]
@@ -1045,9 +1170,11 @@ def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
 
     # Grid
     ax_grid = fig.add_axes([0.02, bottom_panel_h_norm + 0.02, grid_w_norm - 0.03, grid_h_norm - 0.03])
+    ax_grid.set_facecolor("black")  # waveform graticule keeps the black background
     ax_grid.set_xlim(0, grid_w)
     ax_grid.set_ylim(plot_bot, plot_top)
     ax_grid.set_aspect(1)
+    ax_grid.add_patch(patches.Rectangle((0, plot_bot), grid_w, plot_top - plot_bot, facecolor="black", edgecolor="none", zorder=0))
     x_ticks = np.linspace(0, grid_w, 13)
     y_ticks = np.arange(plot_bot, plot_top + 1, ADC_DIV)
     for x in x_ticks: ax_grid.axvline(x, color='#444444', linestyle='--', linewidth=0.5, alpha=0.7, zorder=1)
@@ -1093,17 +1220,17 @@ def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
     if h_offset_str: box_h += 13
     top_y = 300 - box_h
     pad_x = 5
-    ax_right.add_patch(patches.FancyBboxPatch((0, top_y), box_w, box_h, boxstyle="round,pad=0,rounding_size=5", fc="#1a1a1a", ec="#444444", lw=1.5, alpha=0.9, zorder=10))
+    ax_right.add_patch(patches.FancyBboxPatch((0, top_y), box_w, box_h, boxstyle="round,pad=0,rounding_size=5", fc=DATA_BG, ec="#444444", lw=1.5, zorder=10))
     ax_right.text(pad_x, top_y + box_h - 10, "STATE", ha="left", va="center", color="#888888", fontsize=9, fontweight='bold', zorder=20)
-    ax_right.text(95, top_y + box_h - 10, run_str, ha="right", va="center", color="white", fontsize=11, fontweight='bold', zorder=20)
+    packer = HPacker(children=small_caps_areas(run_str, 11), align="baseline", pad=0, sep=0)
+    ab = AnnotationBbox(packer, (95, top_y + box_h - 10), xycoords='data', box_alignment=(1.0, 0.5), frameon=False, pad=0, zorder=20)
+    ax_right.add_artist(ab)
     line_y = top_y + box_h - 18
     ax_right.plot([5, box_w-5], [line_y, line_y], color="#444444", lw=1, zorder=20)
     trig_y_base = line_y - 10
     ax_right.text(pad_x, trig_y_base, "Trigger", ha="left", va="center", color="#AAAAAA", fontsize=9, zorder=20)
-    t1 = TextArea(trig_mode, textprops=dict(color="white", fontsize=11, fontweight='bold'))
     t2 = TextArea(" | ", textprops=dict(color="#666666", fontsize=12, fontweight='bold'))
-    t3 = TextArea(trig_edge, textprops=dict(color="white", fontsize=11, fontweight='bold'))
-    packer = HPacker(children=[t1, t2, t3], align="baseline", pad=0, sep=0)
+    packer = HPacker(children=small_caps_areas(trig_mode, 11) + [t2] + small_caps_areas(trig_edge, 11), align="baseline", pad=0, sep=0)
     ab = AnnotationBbox(packer, (95, trig_y_base), xycoords='data', box_alignment=(1.0, 0.5), frameon=False, pad=0, zorder=20)
     ax_right.add_artist(ab)
     level_y_base = trig_y_base - 13
@@ -1149,8 +1276,6 @@ def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
             ax_right.text(95, cursor_y_base, dy_str, ha="right", va="center", color="white", fontsize=10, fontweight='bold', zorder=20)
 
     # Measurements
-    col1_x = 2
-    col2_x = 52
     top_y  = 300 - box_h - 8
     forced_bits = None
     if args.meas:
@@ -1166,9 +1291,8 @@ def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
             if not forced_bits: forced_bits = None
     else: forced_bits = list(MEASUREMENT_FLAGS.keys())
     meas_c1_list = parse_active_measurements_list(buf, cfg['meas_ch1_offset'], cfg['meas_flag_offset_ch1'], state.get("CH1 Probe Mode", 0), forced_bits)
-    if meas_c1_list: draw_measurement_column(ax_right, col1_x, top_y, ch_number=1, color=ch1_color, meas_list=meas_c1_list, enabled=1)
     meas_c2_list = parse_active_measurements_list(buf, cfg['meas_ch2_offset'], cfg['meas_flag_offset_ch2'], state.get("CH2 Probe Mode", 0), forced_bits)
-    if meas_c2_list: draw_measurement_column(ax_right, col2_x, top_y, ch_number=2, color=ch2_color, meas_list=meas_c2_list, enabled=state["CH2 Enabled"])
+    draw_measurement_box(ax_right, top_y, meas_c1_list, meas_c2_list, ch1_color, ch2_color, state["CH2 Enabled"])
 
     # Waveforms
     if state["Active Channel"] == 1: c2_z = 6
@@ -1184,12 +1308,10 @@ def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
         cols = slice(col_lo, col_hi + 1)
         x_axis = np.arange(300)[cols]
         raw_ch1 = np.frombuffer(buf[0:600], dtype=np.uint8)
-        draw_wave(ax_grid, x_axis, 255 - raw_ch1[0:300][cols], 255 - raw_ch1[300:600][cols],
-                  ch1_color, 5, None, "CH1")
+        draw_wave(ax_grid, x_axis, 255 - raw_ch1[0:300][cols], 255 - raw_ch1[300:600][cols], ch1_color, 5, None, "CH1")
         if state["CH2 Enabled"] and len(buf) >= 1200:
             raw_ch2 = np.frombuffer(buf[600:1200], dtype=np.uint8)
-            draw_wave(ax_grid, x_axis, 255 - raw_ch2[0:300][cols], 255 - raw_ch2[300:600][cols],
-                      ch2_color, c2_z, None, "CH2")
+            draw_wave(ax_grid, x_axis, 255 - raw_ch2[0:300][cols], 255 - raw_ch2[300:600][cols], ch2_color, c2_z, None, "CH2")
 
     # Trigger arrow
     trig_src = state["Trigger Source"]
@@ -1249,14 +1371,14 @@ def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
         if state.get("Cursors X Enable", 0):
             cx1 = 150 + state["Cursor X1 Pos"]
             cx2 = 150 + state["Cursor X2 Pos"]
-            ax_grid.axvline(cx1, color='green', linestyle=(0, (5, 10)))
-            ax_grid.axvline(cx2, color='green', linestyle=(0, (5, 10)))
+            ax_grid.axvline(cx1, color='green', linestyle=('dotted'))
+            ax_grid.axvline(cx2, color='green', linestyle=('dotted'))
 
         if state.get("Cursors Y Enable", 0):
             cy1 = 128 + state["Cursor Y1 Pos"]
             cy2 = 128 + state["Cursor Y2 Pos"]
-            ax_grid.axhline(cy1, color='green', linestyle=(0, (5, 10)))
-            ax_grid.axhline(cy2, color='green', linestyle=(0, (5, 10)))
+            ax_grid.axhline(cy1, color='green', linestyle=('dotted'))
+            ax_grid.axhline(cy2, color='green', linestyle=('dotted'))
 
     ax_grid.axis('off')
 
@@ -1265,81 +1387,115 @@ def write_scope_image(buf, state, args, filename, title_text, disp, config=None,
     ax_bottom.set_xlim(0, 100)
     ax_bottom.set_ylim(0, 100)
     ax_bottom.axis("off")
-    box_h = 60
+    box_h = 50
     box_w = 2.5
-    y_base = 15
+    y_base = 20
+    bottom_pos = ax_bottom.get_position()
+    x_unit_in = bottom_pos.width * fig_width_in / 100.0
+    y_unit_in = bottom_pos.height * fig_height_in / 100.0
+    mutation_aspect = x_unit_in / y_unit_in
+    corner_r = 15.0
+    corner_rx = corner_r / mutation_aspect
+    edge_lw = 1.0
+    edge_pad_x = (edge_lw / 144.0) / x_unit_in
+    edge_pad_y = (edge_lw / 144.0) / y_unit_in
+    renderer = ax_bottom.figure.canvas.get_renderer()
 
-    # CH1
-    x_ch1 = 2
-    rect_ch1 = patches.FancyBboxPatch((x_ch1, y_base), box_w, box_h, boxstyle="round,pad=1", fc=ch1_color, ec="none")
-    ax_bottom.add_patch(rect_ch1)
-    ax_bottom.text(x_ch1 + box_w/2, y_base + box_h/2 - 4, "1", ha="center", va="center", color="#1C1C1C", fontsize=18, fontweight="bold")
-    parts = [c1_vdiv, c1_cpl, c1_prb]
-    x_pos = x_ch1 + box_w + 3
-    if c1_bw_limit == 1: ax_bottom.text(x_pos + 5.5, y_base + box_h/2 - 35, "20M BW Limit", ha="center", va="center", color="#888888", fontsize=8, fontweight="bold")
-    y = y_base + box_h/2 - 2
-    for i, part in enumerate(parts):
-        ax_bottom.text(x_pos, y, part, color="white", fontsize=14, fontweight="bold", va="center")
-        renderer = ax_bottom.figure.canvas.get_renderer()
-        t = ax_bottom.text(x_pos, y, part, fontsize=14)
+    def text_width(text, fontsize, weight="normal"):
+        t = ax_bottom.text(0, 0, text, fontsize=fontsize, fontweight=weight)
         bb = t.get_window_extent(renderer=renderer).transformed(ax_bottom.transData.inverted())
-        width = bb.width
         t.remove()
-        x_pos += width + 2
-        if i < len(parts) - 1:
-            ax_bottom.text(x_pos, y + 3, "|", color="#808080", fontsize=12, va="center", fontweight="bold")
-            x_pos += 2.4
+        return bb.width
+
+    num_fs, info_fs = CH_LABEL_FS, 12
+    part_gap, sep_gap = 1.2, 1.6
+    badge_gap, pad_end = 2.0, 2.0
+
+    def channel_width(number, parts):
+        num_w = text_width(number, num_fs, "bold")
+        badge_w = max(box_w + 1.5, num_w + 3.0)
+        widths = [text_width(part, info_fs, "bold") for part in parts]
+        info_w = sum(widths) + (part_gap + sep_gap) * (len(parts) - 1)
+        return badge_w + badge_gap + info_w + pad_end
+
+    ch1_parts = [c1_vdiv, c1_cpl, c1_prb]
+    ch2_parts = [c2_vdiv, c2_cpl, c2_prb]
+    vdiv_labels = [format_voltage_val(uv, p) for uv in VDIV_BASE_X1.values()
+                   for p in PROBE_LABELS]
+    widest_parts = [max(cands, key=lambda s: text_width(s, info_fs, "bold"))
+                    for cands in (vdiv_labels, ("AC", "DC"), PROBE_LABELS.values())]
+    shared_w = max(channel_width(number, widest_parts) for number in ("CH1", "CH2"))
+
+    def draw_channel_box(x_anchor, right_align, number, parts, edge_color, text_color, digit_color, sep_color, bw_limit):
+        num_w = text_width(number, num_fs, "bold")
+        badge_w = max(box_w + 1.5, num_w + 3.0)
+        widths = [text_width(part, info_fs, "bold") for part in parts]
+        info_w = sum(widths) + (part_gap + sep_gap) * (len(parts) - 1)
+        total_w = shared_w
+        x0 = x_anchor - total_w if right_align else x_anchor
+        x1 = x0 + total_w
+        path = rounded_box_path(x0 + edge_pad_x, y_base + edge_pad_y, total_w - 2 * edge_pad_x, box_h - 2 * edge_pad_y, corner_rx - edge_pad_x, corner_r - edge_pad_y)
+        fill = patches.PathPatch(path, fc=DATA_BG, ec=edge_color, lw=edge_lw, zorder=3)
+        ax_bottom.add_patch(fill)
+        badge_x = x1 - badge_w if right_align else x0
+        badge = patches.Rectangle((badge_x, y_base), badge_w, box_h, fc=edge_color, ec="none", zorder=4)
+        badge.set_clip_path(fill)
+        ax_bottom.add_patch(badge)
+        ax_bottom.add_patch(patches.PathPatch(path, fc="none", ec=edge_color, lw=edge_lw, zorder=6))
+        mid_y = y_base + box_h / 2
+        ax_bottom.text(badge_x + badge_w / 2, mid_y - 4, number, ha="center", va="center", color=digit_color, fontsize=num_fs, fontweight="bold", zorder=7)
+        if right_align:
+            info_start = x0 + pad_end
+            info_end = x1 - badge_w - badge_gap
+        else:
+            info_start = x0 + badge_w + badge_gap
+            info_end = x1 - pad_end
+        own_w = badge_w + badge_gap + info_w + pad_end
+        if len(parts) == 3 and shared_w - own_w > 0.5:
+            sep_w = text_width("|", info_fs, "bold")
+            toks = [parts[0], "|", parts[1], "|", parts[2]]
+            toks_w = [widths[0], sep_w, widths[1], sep_w, widths[2]]
+            gap = max(((info_end - info_start) - sum(toks_w)) / (len(toks) - 1), 0.3)
+            x = info_start
+            for tok, tw in zip(toks, toks_w):
+                is_sep = tok == "|"
+                ax_bottom.text(x + tw / 2 if is_sep else x, mid_y + (1 if is_sep else -2), tok,
+                               color=sep_color if is_sep else text_color, fontsize=info_fs,
+                               fontweight="bold", va="center", ha="center" if is_sep else "left", zorder=7)
+                x += tw + gap
+        else:
+            info_x = info_end - info_w if right_align else info_start
+            x = info_x
+            for i, part in enumerate(parts):
+                ax_bottom.text(x, mid_y - 2, part, color=text_color, fontsize=info_fs, fontweight="bold", va="center", zorder=7)
+                x += widths[i] + part_gap
+                if i < len(parts) - 1:
+                    ax_bottom.text(x, mid_y + 1, "|", color=sep_color, fontsize=info_fs, fontweight="bold", va="center", zorder=7)
+                    x += sep_gap
+        if bw_limit == 1:
+            if right_align:
+                ax_bottom.text(info_end, mid_y - 47, "20M BW Limit", ha="right", va="center", color="#888888", fontsize=8, fontweight="bold", zorder=7)
+            else:
+                ax_bottom.text(info_start, mid_y - 47, "20M BW Limit", ha="left", va="center", color="#888888", fontsize=8, fontweight="bold", zorder=7)
+
+    draw_channel_box(0.0, False, "CH1", ch1_parts, ch1_color, "white", "#1C1C1C", "#808080", c1_bw_limit)
+    if state["CH2 Enabled"]:
+        ch2_edge, ch2_text, ch2_digit, ch2_sep = ch2_color, "white", "#1C1C1C", "#808080"
+    else:
+        ch2_edge, ch2_text, ch2_digit, ch2_sep = "#555555", "#AAAAAA", "#333333", "#666666"
+    draw_channel_box(100.0, True, "CH2", ch2_parts, ch2_edge, ch2_text, ch2_digit, ch2_sep, c2_bw_limit)
 
     # Timebase
     x_tb = 42
-    rect_tb = patches.FancyBboxPatch((x_tb, y_base), 16, box_h, boxstyle="round,pad=1", fc="#3498db", ec="none")
+    tb_w = 16.0
+    rect_tb = patches.PathPatch(rounded_box_path(x_tb, y_base, tb_w, box_h, corner_rx, corner_r), fc="#3498db", ec="none", zorder=2)
     ax_bottom.add_patch(rect_tb)
-    ax_bottom.text(x_tb + 16/2, y_base + box_h/2 - 3, tb_str, ha="center", va="center", color="white", fontsize=16, fontweight="bold")
-
-    # CH2
-    if state["CH2 Enabled"]:
-        box_color   = ch2_color
-        text_color  = "white"
-        digit_color = "#1C1C1C"
-        sep_color   = "#808080"
-    else:
-        box_color   = "#555555"
-        text_color  = "#AAAAAA"
-        digit_color = "#333333"
-        sep_color   = "#666666"
-    x_ch2 = 95.5
-    rect_ch2 = patches.FancyBboxPatch((x_ch2, y_base), box_w, box_h, boxstyle="round,pad=1", fc=box_color, ec="none")
-    ax_bottom.add_patch(rect_ch2)
-    ax_bottom.text(x_ch2 + box_w/2, y_base + box_h/2 - 4, "2", ha="center", va="center", color=digit_color, fontsize=18, fontweight="bold")
-    if c2_bw_limit == 1: ax_bottom.text(x_ch2 - 9, y_base + box_h/2 - 35, "20M BW Limit", ha="center", va="center", color="#888888", fontsize=8, fontweight="bold")
-    parts = [c2_vdiv, c2_cpl, c2_prb]
-    sep = "|"
-    renderer = ax_bottom.figure.canvas.get_renderer()
-    widths = []
-    for part in parts:
-        t = ax_bottom.text(0, 0, part, fontsize=14)
-        bb = t.get_window_extent(renderer=renderer).transformed(ax_bottom.transData.inverted())
-        widths.append(bb.width)
-        t.remove()
-    t = ax_bottom.text(0, 0, sep, fontsize=12)
-    bb = t.get_window_extent(renderer=renderer).transformed(ax_bottom.transData.inverted())
-    sep_w = bb.width
-    t.remove()
-    total_w = sum(widths) + sep_w * (len(parts) - 1)
-    x_start = x_ch2 - total_w - 11
-    y = y_base + box_h/2 - 2
-    x = x_start
-    for i, part in enumerate(parts):
-        ax_bottom.text(x, y, part, color=text_color, fontsize=14, fontweight="bold", va="center")
-        x += widths[i] + 2
-        if i < len(parts) - 1:
-            ax_bottom.text(x, y + 3, sep, color=sep_color, fontsize=12, fontweight="bold", va="center")
-            x += 2.4
+    ax_bottom.text(x_tb + tb_w / 2, y_base + box_h / 2 - 4, tb_str, ha="center", va="center", color="white", fontsize=CH_LABEL_FS, fontweight="bold", zorder=7)
 
     fig = plt.gcf()
     size_inches = fig.get_size_inches()
     calc_dpi = args.width / size_inches[0]
-    plt.savefig(f"{filename}.png", dpi=calc_dpi, facecolor='black')
+    plt.savefig(f"{filename}.png", dpi=calc_dpi, facecolor=APP_BG)
     plt.close(fig)
     print(f"Saved image:      {filename}.png")
 
@@ -1350,8 +1506,28 @@ FPGA_CAPTURE_PREFIX = "Zeeweii_Waveform"
 PUSH_BUFFER_PREFIX = "Zeeweii_Buffer"
 
 
+def output_is_directory(value):
+    if os.path.isdir(value):
+        return True
+    return value.endswith(os.sep) or (os.altsep is not None and value.endswith(os.altsep))
+
+
 def output_prefix(args, default):
+    if args.output_dir:
+        return os.path.join(args.output_dir, default)
     return default if args.output == DEFAULT_OUTPUT else args.output
+
+
+def output_stem(args, name):
+    if args.output_dir:
+        return os.path.join(args.output_dir, name)
+    return name if args.output == DEFAULT_OUTPUT else f"{args.output}_{name}"
+
+
+def output_base(args, name):
+    if args.output_dir:
+        return os.path.join(args.output_dir, name)
+    return name if args.output == DEFAULT_OUTPUT else args.output
 
 
 def generate_waveform(image_path, scale=False, output_filename="waveform_pattern_mod.bin"):
@@ -1436,6 +1612,16 @@ FPGA_CAPTURE_MODE_DELTA = 1
 FPGA_CAPTURE_CODEC_ESCAPE = 0xF
 FPGA_CAPTURE_BLOCK_SAMPLES = 1000
 
+SAVED_FPGA_MAGIC = b"ZWFCAP\0\0"
+SAVED_FPGA_VERSION = 1
+SAVED_FPGA_HEADER_LEN = 64
+SAVED_FPGA_SLOT_SIZE = 0xA000
+SAVED_FPGA_COMMIT = 0x45564153
+SAVED_FPGA_SLOTS = (0x080E0000, 0x080EA000, 0x080F4000)
+SAVED_FPGA_CAPTURE_CAPACITY = SAVED_FPGA_SLOT_SIZE - SAVED_FPGA_HEADER_LEN
+
+INTERACTIVE_HELP = ("Press 'c' capture a live waveform, 'l' for an LCD screenshot, or open a saved screenshot ('q' to quit):")
+
 FRAME_SYNC = b"\xA5\x5A"
 FRAME_VERSION = 1
 FRAME_HELLO = 0x01
@@ -1515,6 +1701,10 @@ class LcdScreenshotError(Exception):
 
 
 class FpgaCaptureError(Exception):
+    pass
+
+
+class SavedFpgaError(Exception):
     pass
 
 
@@ -1694,6 +1884,7 @@ class ScopeLink:
     def switch_rate(self, rate):
         if not WINDOWS or rate != self.baud:
             self.ser.baudrate = rate
+        self.ser.baudrate = rate
         self.parser.reset()
         self.ser.reset_input_buffer()
         self.baud = rate
@@ -1729,8 +1920,7 @@ class ScopeLink:
             if frame.type != FRAME_INFO or len(frame.payload) < 9:
                 raise LinkError("unexpected reply 0x%02X to HELLO" % frame.type)
             version, max_control, max_data, caps = struct.unpack_from("<BHHI", frame.payload, 0)
-            return dict(version=version, max_control=max_control,
-                        max_data=max_data, caps=caps)
+            return dict(version=version, max_control=max_control, max_data=max_data, caps=caps)
         raise FrameTimeout("no INFO after %d attempts" % attempts)
 
     def set_baud(self, rate):
@@ -1758,8 +1948,7 @@ class ScopeLink:
 
 
 
-    def persist(self, addr=PERSIST_BASE, length=None, timeout=5.0, caps=None,
-                stats=None, debug=False, retries=2):
+    def persist(self, addr=PERSIST_BASE, length=None, timeout=5.0, caps=None, stats=None, debug=False, retries=2):
         if caps is not None and not (caps & CAP_FLASH):
             raise RemoteError("persistent flash backup unsupported by firmware (caps: 0x%02X)" % caps)
         if length is None:
@@ -1768,10 +1957,7 @@ class ScopeLink:
             raise ValueError("0x%08X is outside the persistent window 0x%08X-0x%08X" % (addr, PERSIST_BASE, PERSIST_LIMIT - 1))
         if not 1 <= length <= PERSIST_LIMIT - addr:
             raise ValueError("%d bytes from 0x%08X runs past the window end 0x%08X" % (length, addr, PERSIST_LIMIT - 1))
-        return self.fetch_retry(FRAME_PERSIST, FRAME_PERSIST_BEGIN,
-                                FRAME_CONTAINER_FLASH, timeout, stats=stats,
-                                retries=retries, debug=debug,
-                                payload=struct.pack("<II", addr, length))
+        return self.fetch_retry(FRAME_PERSIST, FRAME_PERSIST_BEGIN, FRAME_CONTAINER_FLASH, timeout, stats=stats, retries=retries, debug=debug, payload=struct.pack("<II", addr, length))
 
     def request(self, ftype, timeout, payload=b""):
         seq = self.next_seq()
@@ -1787,12 +1973,10 @@ class ScopeLink:
                     raise LinkError("no reply to request 0x%02X after 3 attempts" % ftype)
         raise LinkError("request failed")
 
-    def fetch(self, req_type, begin_type, container, timeout, stats=None,
-              payload=b""):
+    def fetch(self, req_type, begin_type, container, timeout, stats=None, payload=b""):
         if stats is None:
             stats = {}
-        stats.update(frames=0, request_tries=0, busy_retries=0,
-                     crc_retries=0, duplicates=0, out_of_order=0)
+        stats.update(frames=0, request_tries=0, busy_retries=0, crc_retries=0, duplicates=0, out_of_order=0)
         while True:
             try:
                 seq, begin, tries = self.request(req_type, timeout, payload)
@@ -1990,8 +2174,7 @@ def lcd_screenshot_rle_decode(encoded, expect):
 def lcd_parse_screenshot(data):
     if len(data) < LCD_SCREENSHOT_HEADER_LEN:
         raise LcdScreenshotError("screenshot is %d bytes, shorter than the header" % len(data))
-    (magic, version, width, height, fb_len, pal_len, payload_len, fb_crc,
-     pal_crc, block_size, total_blocks) = struct.unpack_from("<8s10I", data, 0)
+    (magic, version, width, height, fb_len, pal_len, payload_len, fb_crc, pal_crc, block_size, total_blocks) = struct.unpack_from("<8s10I", data, 0)
     mode, enc_len = struct.unpack_from("<II", data, 48)
     if magic != LCD_SCREENSHOT_MAGIC:
         raise LcdScreenshotError("bad container magic %r" % magic)
@@ -2025,9 +2208,7 @@ def lcd_parse_screenshot(data):
         raise LcdScreenshotError("palette CRC32 mismatch")
     if (zlib.crc32(fb) & 0xFFFFFFFF) != fb_crc:
         raise LcdScreenshotError("framebuffer CRC32 mismatch")
-    info = dict(width=width, height=height, fb_len=fb_len, pal_len=pal_len,
-                block_size=block_size, total_blocks=total_blocks,
-                mode=mode, enc_len=enc_len)
+    info = dict(width=width, height=height, fb_len=fb_len, pal_len=pal_len, block_size=block_size, total_blocks=total_blocks, mode=mode, enc_len=enc_len)
     return info, fb, pal
 
 
@@ -2128,10 +2309,8 @@ def fpga_capture_decode_blocks(data, start, samples, block_samples):
 def fpga_capture_parse(data):
     if len(data) < FPGA_CAPTURE_HEADER_LEN:
         raise FpgaCaptureError("waveform capture is %d bytes, shorter than the header" % len(data))
-    (magic, version, flags, samples_ch1, samples_ch2, bytes_per_sample,
-     sample_rate_hz, timebase_ns_l, timebase_ns_h, crc_ch1, crc_ch2,
-     payload_len, block_size, blocks, ring_len, settings_len, settings_crc,
-     meas_ch1_len, meas_ch1_crc, meas_ch2_len, meas_ch2_crc,
+    (magic, version, flags, samples_ch1, samples_ch2, bytes_per_sample, sample_rate_hz, timebase_ns_l, timebase_ns_h, crc_ch1, crc_ch2,
+     payload_len, block_size, blocks, ring_len, settings_len, settings_crc, meas_ch1_len, meas_ch1_crc, meas_ch2_len, meas_ch2_crc,
      state_len, encoding, encoded_len, block_samples) = struct.unpack_from("<8s24I", data, 0)
     if magic != FPGA_CAPTURE_MAGIC:
         raise FpgaCaptureError("bad waveform capture magic %r" % magic)
@@ -2207,9 +2386,7 @@ def fpga_capture_parse(data):
             if ring_len and record_start >= ring_len:
                 raise FpgaCaptureError("record start %d is outside the %d-sample ring" % (record_start, ring_len))
         else:
-            info.update(visible_offset=0, visible_samples=samples_ch1,
-                        window_start=0, window_length=samples_ch1,
-                        trigger_sample=None)
+            info.update(visible_offset=0, visible_samples=samples_ch1, window_start=0, window_length=samples_ch1, trigger_sample=None)
         if samples_ch2 != (samples_ch1 if ch2_en else 0):
             raise FpgaCaptureError("CH2 has %d samples, CH1 has %d (CH2 %s)" % (samples_ch2, samples_ch1, "enabled" if ch2_en else "disabled"))
         if payload_len != samples_ch1 + samples_ch2:
@@ -2349,16 +2526,12 @@ def fpga_capture_interp_trace(bins, context, ctx_left, n, frac):
         idx = np.clip(base + offs, 0, last)
         acc = int(bank[phase] @ ctx[idx])
         curve[i] = min(max(acc, 0), 255 << 15) >> 15
-    return dict(x=xs, lo=curve, hi=curve, p05=curve, p25=curve, p50=curve,
-                p75=curve, p95=curve, density=None,
-                extent=(0.0, 300.0, -0.5, 255.5))
+    return dict(x=xs, lo=curve, hi=curve, p05=curve, p25=curve, p50=curve, p75=curve, p95=curve, density=None, extent=(0.0, 300.0, -0.5, 255.5))
 
 MAX_INTERP_SAMPLES = 300
 
 
-def fpga_capture_wave_layers(samples, bins, columns=None, span=None, interp=False,
-                     context=None, ctx_left=0, n=None, frac=0.0,
-                     col_start=0, col_end=300):
+def fpga_capture_wave_layers(samples, bins, columns=None, span=None, interp=False, context=None, ctx_left=0, n=None, frac=0.0, col_start=0, col_end=300):
     a = np.frombuffer(samples, dtype=np.uint8).astype(np.int32)
     if n is None:
         n = len(a)
@@ -2386,8 +2559,7 @@ def fpga_capture_wave_layers(samples, bins, columns=None, span=None, interp=Fals
         pct[:, i] = np.percentile(a[edges[i]:edges[i + 1]], (5, 25, 50, 75, 95))
     x0 = u[0] * scale
     x = x0 + (np.arange(nb) + 0.5) * (len(a) * scale) / nb
-    cidx = np.clip(np.floor((u + 0.5) * columns / n).astype(np.int64),
-                   0, columns - 1)
+    cidx = np.clip(np.floor((u + 0.5) * columns / n).astype(np.int64), 0, columns - 1)
     hist = np.bincount(cidx * 256 + a, minlength=columns * 256).reshape(columns, 256)
     peak = hist.max()
     density = np.zeros(hist.shape)
@@ -2401,14 +2573,12 @@ def fpga_capture_wave_layers(samples, bins, columns=None, span=None, interp=Fals
         lo = np.where(mask, np.nan, lo)
         hi = np.where(mask, np.nan, hi)
         pct[:, mask] = np.nan
-    return dict(x=x, lo=lo, hi=hi, p05=pct[0], p25=pct[1], p50=pct[2],
-                p75=pct[3], p95=pct[4],
-                density=density.T, extent=(0.0, 300.0, -0.5, 255.5))
+    return dict(x=x, lo=lo, hi=hi, p05=pct[0], p25=pct[1], p50=pct[2], p75=pct[3], p95=pct[4], density=density.T, extent=(0.0, 300.0, -0.5, 255.5))
 
 
 def timebase_label(ns):
     if ns < 1000: return f"{ns:g}ns"
-    if ns < 1000000: return f"{ns / 1000:g}us"
+    if ns < 1000000: return f"{ns / 1000:g}µs"
     if ns < 1000000000: return f"{ns / 1e6:g}ms"
     return f"{ns / 1e9:g}s"
 
@@ -2474,8 +2644,7 @@ def fpga_capture_process_buffer(data, stem, args):
         if args.datetime: title_text += f" {datetime.now():%Y-%m-%d %H:%M:%S}"
     sidecar = args.debug or args.sidecar
     if sidecar:
-        save_capture_csv(image_stem, info, state, ch1, ch2,
-                         data_start, data_count, frac)
+        save_capture_csv(image_stem, info, state, ch1, ch2, data_start, data_count, frac)
     disp = write_scope_text(buf, image_stem, state, CONFIG_DSO3D12,
                             title_text=title_text or
                             f"Zeeweii Buffer Dump ({datetime.now():%Y-%m-%d %H:%M:%S})",
@@ -2489,8 +2658,7 @@ def fpga_capture_process_buffer(data, stem, args):
     col_start, col_end = 0, 300
     if not explicit and state.get("Roll Mode Enable", 0) == 1:
         col_start = max(0, min(int(state.get("Display Start Column", 0)), 299))
-        col_end = min(300, max(col_start + 1,
-                               int(state.get("Display End Column", 299)) + 1))
+        col_end = min(300, max(col_start + 1, int(state.get("Display End Column", 299)) + 1))
     layers = {}
     if data_count > 0:
         trig_src = state.get("Trigger Source", 0)
@@ -2513,14 +2681,20 @@ def fpga_capture_process_buffer(data, stem, args):
     if args.title:
         title_text = args.title
         if args.datetime: title_text += f" {datetime.now():%Y-%m-%d %H:%M:%S}"
-    write_scope_image(buf, state, args, image_stem, title_text, disp,
-                      config=CONFIG_DSO3D12, layers=layers, window=window)
+    write_scope_image(buf, state, args, image_stem, title_text, disp, config=CONFIG_DSO3D12, layers=layers, window=window)
     return True
 
 
 def process_push(buffer, args):
-    if len(buffer) >= 800 and b"--CH1--" in buffer:
-        base_name = unique_stem(PUSH_BUFFER_PREFIX, ".bin")
+    if buffer[:8] == FPGA_CAPTURE_MAGIC:
+        stem = unique_stem(output_prefix(args, FPGA_CAPTURE_PREFIX), ".bin")
+        path = f"{stem}.bin"
+        with open(path, "wb") as f: f.write(buffer)
+        print(f"\nSaved data:       {path}")
+        if not fpga_capture_process_buffer(buffer, stem, args):
+            print("Waveform capture could not be rendered.")
+    elif len(buffer) >= 800 and b"--CH1--" in buffer:
+        base_name = unique_stem(output_prefix(args, PUSH_BUFFER_PREFIX), ".bin")
         with open(f"{base_name}.bin", "wb") as f: f.write(buffer)
         print(f"\nSaved data:       {base_name}.bin")
         text = buffer.replace(b"\x00", b"").decode("utf-8", errors="ignore")
@@ -2561,9 +2735,7 @@ def fpga_capture_request(link, prefix, args):
     print("\nRequesting waveform capture...")
     stats = {}
     try:
-        data, _ = link.fetch_retry(FRAME_FPGA_CAPTURE, FRAME_FPGA_CAPTURE_BEGIN,
-                                   FRAME_CONTAINER_FPGA_CAPTURE, timeout=5.0,
-                                   stats=stats, debug=args.debug)
+        data, _ = link.fetch_retry(FRAME_FPGA_CAPTURE, FRAME_FPGA_CAPTURE_BEGIN, FRAME_CONTAINER_FPGA_CAPTURE, timeout=5.0, stats=stats, debug=args.debug)
     except Exception:
         print(format_transfer_stats(stats))
         raise
@@ -2577,8 +2749,7 @@ def fpga_capture_request(link, prefix, args):
 
 
 def _open_scope_once(port, baud, timeout, toggle_lines):
-    ser = serial.Serial(None, baud, bytesize=8, parity="N", stopbits=1,
-                        timeout=timeout)
+    ser = serial.Serial(None, baud, bytesize=8, parity="N", stopbits=1, timeout=timeout)
     ser.port = port
     if toggle_lines:
         ser.dsrdtr = True
@@ -2758,13 +2929,13 @@ def try_scope_link(port, baud):
     try:
         for attempt in range(SCOPE_HELLO_TRIES):
             try:
-                link, rate, _info = open_link(ser, baud)
+                link, rate, info = open_link(ser, baud)
             except (LinkError, FrameTimeout, ScopeError) as e:
                 if attempt + 1 == SCOPE_HELLO_TRIES:
                     raise e
                 time.sleep(SCOPE_HELLO_PAUSE)
             else:
-                return ser, link, rate
+                return ser, link, rate, info
     except (serial_exceptions + (LinkError, FrameTimeout, ScopeError)):
         pass
     close_quietly(ser)
@@ -2915,8 +3086,7 @@ class FlashImage:
     @property
     def span(self):
         lo = min(self.hdr_addr, self.run_addr)
-        hi = max(self.hdr_addr + CONTAINER_HEADER_PAGE,
-                 self.run_addr + self.run_len)
+        hi = max(self.hdr_addr + CONTAINER_HEADER_PAGE, self.run_addr + self.run_len)
         return lo, hi
 
     @property
@@ -2943,9 +3113,7 @@ def parse_container(blob, path):
     while offset < len(blob):
         if len(blob) - offset < CONTAINER_HEADER_LEN:
             raise FlashError(FLASH_REFUSED, "%s: %d bytes after image%d are shorter than a 64-byte header" % (path, len(blob) - offset, len(records)))
-        (magic, image_type, attrs, run_addr, run_len, hdr_addr, upgrade_addr,
-         body_crc, upd_no, version, flags, reserved, next_boot,
-         header_crc) = struct.unpack_from("<IHH6I16s4I", blob, offset)
+        (magic, image_type, attrs, run_addr, run_len, hdr_addr, upgrade_addr, body_crc, upd_no, version, flags, reserved, next_boot, header_crc) = struct.unpack_from("<IHH6I16s4I", blob, offset)
         if magic != CONTAINER_MAGIC:
             raise FlashError(FLASH_REFUSED, "%s: no container header at offset 0x%X (magic 0x%08X), file not recognized." % (path, offset, magic))
         record_len = CONTAINER_HEADER_LEN + run_len
@@ -2956,8 +3124,7 @@ def parse_container(blob, path):
         stream = blob[offset:offset + record_len]
         if jamcrc32(stream[CONTAINER_HEADER_LEN:]) != body_crc:
             raise FlashError(FLASH_REFUSED, "%s: image%d content checksum does not match the body" % (path, len(records)))
-        records.append(FlashImage(len(records), offset, image_type, attrs, run_addr, run_len, hdr_addr, upgrade_addr,
-                                  upd_no, version, flags, next_boot, stream, path))
+        records.append(FlashImage(len(records), offset, image_type, attrs, run_addr, run_len, hdr_addr, upgrade_addr, upd_no, version, flags, next_boot, stream, path))
         offset += record_len
     if not records:
         raise FlashError(FLASH_REFUSED, "%s is empty" % path)
@@ -3181,9 +3348,7 @@ class IspLink:
         else:
             where = " before the first block"
         cause = "" if exc is None else " (%s)" % exc
-        return FlashError(FLASH_PORT_GONE,
-                          "port no longer available during %s%s%s, power cycle the scope and retry"
-                          % (action, where, cause))
+        return FlashError(FLASH_PORT_GONE, "port no longer available during %s%s%s, power cycle the scope and retry" % (action, where, cause))
 
     def _node_present(self):
         return (not self.checks_node) or os.path.exists(self.port)
@@ -3284,8 +3449,7 @@ class IspLink:
         self.write(b"reboot\r\n")
         self._esc_burst(50)
 
-    def sync(self, budget=ISP_SYNC_TIMEOUT, storm=False,
-             min_ready=ISP_SYNC_MIN, gap=0.0):
+    def sync(self, budget=ISP_SYNC_TIMEOUT, storm=False, min_ready=ISP_SYNC_MIN, gap=0.0):
         self.drain()
         if storm:
             self.write(bytes((ISP_ESC,) * ISP_SYNC_MIN))
@@ -3390,9 +3554,7 @@ class IspLink:
         step = max(1, total // 20)
         if number != total and number % step:
             return
-        print("  block %d/%d (%3d%%) at %s baud - keep the power button held"
-              % (number, total, 100 * number // total,
-                 baud_label(self.baud)))
+        print("  block %d/%d (%3d%%) at %s baud - keep the power button held" % (number, total, 100 * number // total, baud_label(self.baud)))
 
     def _send_block(self, block, number, total):
         for attempt in range(1, XMODEM_RETRIES + 1):
@@ -3520,8 +3682,7 @@ def run_flash(args):
     if answer != "":
         raise FlashError(FLASH_REFUSED, "only Enter proceeds, no data sent")
     try:
-        ser = open_scope_port(port, baud=SCOPE_BOOT_BAUD, timeout=ISP_POLL,
-                              toggle_lines=False)
+        ser = open_scope_port(port, baud=SCOPE_BOOT_BAUD, timeout=ISP_POLL, toggle_lines=False)
     except LinkError as e:
         raise FlashError(FLASH_NO_PORT, str(e))
 
@@ -3704,7 +3865,7 @@ def main():
     parser.add_argument("source", nargs="?", help="Serial port, saved waveform .bin file/directory, .fls firmware to flash")
     parser.add_argument("--port", nargs="?", const=PORT_LIST, default=None, metavar="PORT", help="Scope serial port, leave blank to list valid ports")
     parser.add_argument("--baud", type=baud_arg, default=None, help="Serial port baud rate 115200-2M (default 1M)")
-    parser.add_argument("--output", default=DEFAULT_OUTPUT, help="Output filename prefix")
+    parser.add_argument("--output", default=DEFAULT_OUTPUT, help="Output filename prefix or a directory")
     parser.add_argument("--sidecar", action="store_true", help="Write .txt/.csv data files")
     parser.add_argument("--width", type=int, default=1650, help="Output image width in pixels (default 1650)")
     parser.add_argument("--title", type=str, default=None, help="Display custom title")
@@ -3722,6 +3883,13 @@ def main():
     parser.add_argument("--dso2512g_v2", action="store_true", help="DSO2512G v2.x firmware")
     parser.add_argument("--debug", action="store_true", help="Display debug output")
     args = parser.parse_args()
+    args.output_dir = None
+    if args.output != DEFAULT_OUTPUT and output_is_directory(args.output):
+        try:
+            os.makedirs(args.output, exist_ok=True)
+        except OSError as e:
+            parser.error("cannot create output directory %r: %s" % (args.output, e))
+        args.output_dir = args.output
 
     preset = None
     if len(sys.argv) == 1:
@@ -3815,7 +3983,7 @@ def main():
         sys.exit(code)
 
     elif args.waveform:
-        ok = generate_waveform(args.source, scale=args.scale, output_filename=args.output)
+        ok = generate_waveform(args.source, scale=args.scale, output_filename=output_prefix(args, "waveform_pattern_mod.bin"))
         sys.exit(EXIT_OK if ok else EXIT_FAIL)
 
     elif os.path.isdir(args.source):
@@ -3831,21 +3999,18 @@ def main():
                         base_name = os.path.splitext(os.path.basename(fname))[0]
                         if buffer[:8] == FPGA_CAPTURE_MAGIC:
                             print(f"\nProcessing:       {fname}")
-                            if args.output != DEFAULT_OUTPUT:
-                                base_name = f"{args.output}_{base_name}"
+                            base_name = output_stem(args, base_name)
                             if args.datetime: base_name += f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                             if not fpga_capture_process_buffer(buffer, base_name, args):
                                 failures += 1
                         elif buffer[:8] == LCD_SCREENSHOT_MAGIC:
                             print(f"\nProcessing:       {fname}")
-                            if args.output != DEFAULT_OUTPUT:
-                                base_name = f"{args.output}_{base_name}"
+                            base_name = output_stem(args, base_name)
                             if args.datetime: base_name += f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                             lcd_process_screenshot_buffer(buffer, base_name)
                         elif size == 2048:
                             print(f"\nProcessing:       {fname}")
-                            if args.output == DEFAULT_OUTPUT: filename = base_name
-                            else: filename = f"{args.output}_{base_name}"
+                            filename = output_stem(args, base_name)
                             if args.datetime: filename += f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                             process_capture(buffer, filename, args)
                     except KeyboardInterrupt: raise
@@ -3863,8 +4028,7 @@ def main():
         try:
             size = os.path.getsize(args.source)
             with open(args.source, 'rb') as f: buffer = f.read()
-            base_name = os.path.splitext(os.path.basename(args.source))[0]
-            if args.output != DEFAULT_OUTPUT: base_name = args.output
+            base_name = output_base(args, os.path.splitext(os.path.basename(args.source))[0])
             if args.datetime: base_name += f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
             if buffer[:8] == FPGA_CAPTURE_MAGIC:
                 sys.exit(EXIT_OK if fpga_capture_process_buffer(buffer, base_name, args)
@@ -3875,10 +4039,7 @@ def main():
             if not (2034 <= size <= 2048):
                 print(f"Error: Invalid file size ({size} bytes, expected 2048).")
                 sys.exit(EXIT_FAIL)
-            if args.output == DEFAULT_OUTPUT: filename = os.path.splitext(os.path.basename(args.source))[0]
-            else: filename = args.output
-            if args.datetime: filename += f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            process_capture(buffer, filename, args)
+            process_capture(buffer, base_name, args)
             sys.exit(EXIT_OK)
         except Exception as e:
             print(f"File Error: {e}")
@@ -3928,13 +4089,12 @@ def main():
             link = None
             active_baud = None
             if preset is not None:
-                ser, link, active_baud = preset
+                ser, link, active_baud, info = preset
                 preset = None
                 clear_status()
             while ser is None:
                 try:
-                    ser = open_scope_port(args.source,
-                                          toggle_lines=False)
+                    ser = open_scope_port(args.source, toggle_lines=False)
                 except (serial_exceptions + (LinkError,)):
                     if ser:
                         try: ser.close()
@@ -3946,7 +4106,7 @@ def main():
             while link is None:
                 clear_status()
                 try:
-                    link, active_baud, _ = open_link(ser, args.baud)
+                    link, active_baud, info = open_link(ser, args.baud)
                     break
                 except serial_exceptions:
                     if ser:
@@ -3964,7 +4124,7 @@ def main():
                 continue
             baud_text = baud_label(active_baud)
             print(f"\nZeeweii DSO3D12 connected. ({baud_text} baud)")
-            print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, or open a saved screenshot to download ('q' to quit):")
+            print(INTERACTIVE_HELP)
             lcd_screenshot_pending = False
             fpga_capture_pending = False
             push_buf = bytearray()
@@ -3985,7 +4145,7 @@ def main():
                                 elif key.lower() == "q":
                                     raise KeyboardInterrupt
                                 else:
-                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, or open a saved screenshot to download ('q' to quit):")
+                                    print(INTERACTIVE_HELP)
                         else:
                             try:
                                 ready, _, _ = select.select([sys.stdin], [], [], 0)
@@ -4009,14 +4169,15 @@ def main():
                                 elif cmd in ("l", "lcd", "screenshot"):
                                     lcd_screenshot_pending = True
                                 else:
-                                    print("Press 'c' to capture the live waveform, 'l' for an LCD screenshot, or open a saved screenshot to download ('q' to quit):")
+                                    print(INTERACTIVE_HELP)
                     if ser.in_waiting:
                         chunk = ser.read(ser.in_waiting)
                         if chunk:
                             push_buf.extend(chunk)
                             push_last_rx = time.monotonic()
                             if not push_notified and len(push_buf) > 2064:
-                                print("\nReceiving scope data...", end='', flush=True)
+                                if active_baud < 921600:
+                                    print("\nReceiving scope data...", end='', flush=True)
                                 push_notified = True
                             if len(push_buf) > PUSH_BUF_LIMIT:
                                 push_buf.clear()

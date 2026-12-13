@@ -1,4 +1,4 @@
-// Placeholder startup hook, replacable by a strong app_init() under app/src/
+// Scope initialization
 
-__attribute__((weak)) void app_init(void) {
+void app_init(void) {
 }

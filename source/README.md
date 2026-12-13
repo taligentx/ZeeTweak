@@ -17,7 +17,7 @@ This is a buildable source for the stock firmware with hooks to add custom code.
     ```
 
 ## Build
-This generates a source from the stock firmware, merges SDK functions, compiles additional code from the `app` directory, and produces a new `ZeeTweak` .fls file in `firmware` to flash to the scope using `zeetweak.py` or other tools.
+This generates a source from the stock firmware, merges SDK functions, compiles additional code from the `app` directory, removes superceded code, and produces a new `ZeeTweak` .fls file in `firmware` to flash to the scope using `zeetweak.py` or other tools.
 
 1. Copy the stock firmware `dso3d12_v3.0.7_III.fls` to the `firmware` directory.
 2. Add the toolchain to `PATH`:
@@ -26,19 +26,17 @@ This generates a source from the stock firmware, merges SDK functions, compiles 
     ```
 3. Run `make`
 
-
 ## Code
 Additional code goes in `app`, with functional examples.
 - The stock firmware uses a bare-metal main superloop (no RTOS with tasks, etc).
 - Hooks are setup in scope initialization for `app_init.c` and in the main loop for `app_mainloop.c`.
 - Stock functions can be called, a few examples are in `app/inc/zw_api.h`.
 - Available resources:
-  - Flash: ~72KB, limited by a section of flash used for persistent storage (UUID, calibration, settings, screenshots, etc).
-    - There is an additional ~124KB of free flash after the persistent storage, but this is not currently setup for use.
-  - SRAM: ~74KB
+  - Flash: ~18.4KB free for new code (the image ends at 0x08082654, and must stay below 0x08087000, where the first saved FPGA waveform slot begins).
+  - SRAM: ~71KB free (0x20036370-0x20048000).
 
 ## Notes
-- This source is based on the [Winner Micro W806 SDK v0.6.0](https://www.winnermicro.com/upload/1/editor/1642037102612.rar). The W806 has two other SDKs available:
+- This source is based on the [Winner Micro W806 SDK v0.6.0](https://www.winnermicro.com/upload/1/editor/1642037102612.rar), the original SDK that built the scope firmware. The W806 has two other SDKs available:
   - Winner Micro IoT SDK: https://doc.winnermicro.net/download/version/
   - wm-sdk-w806:  https://github.com/IOsetting/wm-sdk-w806
 - During `make`, SDK functions override the built-in functions in the stock firmware - added code can use the W806 SDK functions.

@@ -8,6 +8,7 @@ GEN_BINS =
 endif
 
 CSRCS := $(wildcard src/*.c)
+COPTS_screenshot_viewer = -Os
 
 sinclude $(TOP_DIR)/tools/W806/rules.mk
 
