@@ -25,11 +25,19 @@ static const volatile uint8_t *flash_window(uint32_t addr) {
 
 uint32_t flash_backup_range(uint32_t addr, uint32_t len) {
     if (len == 0u) return 0u;
-    if (addr < FLASH_BACKUP_BASE || addr >= FLASH_BACKUP_LIMIT) return 0u;
-    if (len > FLASH_BACKUP_LIMIT - addr) return 0u;
-    range_addr = addr;
-    range_len = len;
-    return 1u;
+    if (addr >= FLASH_BACKUP_BASE && addr < FLASH_BACKUP_LIMIT &&
+        len <= FLASH_BACKUP_LIMIT - addr) {
+        range_addr = addr;
+        range_len = len;
+        return 1u;
+    }
+    if (addr >= FLASH_BACKUP_FPGA0_BASE && addr < FLASH_BACKUP_FPGA0_LIMIT &&
+        len <= FLASH_BACKUP_FPGA0_LIMIT - addr) {
+        range_addr = addr;
+        range_len = len;
+        return 1u;
+    }
+    return 0u;
 }
 
 
