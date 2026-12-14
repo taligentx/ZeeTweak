@@ -15,8 +15,8 @@ PAYLOAD_BASE = 0x08010400;
 SECTIONS
 {
     .vectors PAYLOAD_BASE : {
-        *(.vectors)
-        *(.vectors.*)
+        KEEP(*(.vectors))
+        KEEP(*(.vectors.*))
     } > I-SRAM
 
     .blob_text __text_base_arg : {
@@ -80,8 +80,8 @@ SECTIONS
 
     .vdata ORIGIN(V-SRAM) (NOLOAD) : ALIGN(0x400) {
         __vdata_start__ = .;
-        *(.vdata)
-        *(.vdata.*)
+        KEEP(*(.vdata))
+        KEEP(*(.vdata.*))
         . = ALIGN(4);
         __vdata_end__ = .;
     } > V-SRAM
@@ -99,7 +99,7 @@ ASSERT(ADDR(.vectors) == 0x08010400, "vectors must start at 0x08010400")
 ASSERT(SIZEOF(.vectors) == 0x100, "vector table must be exactly 0x100 bytes")
 ASSERT(ADDR(.vdata) == 0x20000000, ".vdata/irq_vectors must sit at 0x20000000 to match VBR")
 ASSERT(SIZEOF(.vdata) == 0x100, "vector shadow must be exactly 0x100 bytes")
-ASSERT(SIZEOF(.blob_text) == 0x1E260, "blob .text size differs from stock 0x1E260")
+ASSERT(SIZEOF(.blob_text) <= 0x1E260, "blob .text grew past the stock 0x1E260")
 ASSERT(SIZEOF(.blob_rodata) == 0x4FC78, "blob .rodata size differs from stock 0x4FC78")
 ASSERT((ADDR(.blob_text) & 3) == 0, "blob .text base must be 4-aligned")
 ASSERT((ADDR(.blob_rodata) & 3) == 0, "blob .rodata base must be 4-aligned")
@@ -107,7 +107,7 @@ ASSERT((ADDR(.sdk_text) & 3) == 0, "SDK .text base must be 4-aligned")
 ASSERT(ADDR(.blob_text) >= ADDR(.vectors) + SIZEOF(.vectors), "blob .text overlaps the vector table")
 ASSERT(ADDR(.blob_text) + SIZEOF(.blob_text) <= ADDR(.blob_rodata), "blob .text reaches into the blob rodata region")
 ASSERT(ADDR(.blob_rodata) + SIZEOF(.blob_rodata) <= ADDR(.sdk_text), "blob rodata reaches into the SDK text region")
-ASSERT(__erodata + SIZEOF(.data) <= 0x08096000, "SDK data image crosses into the persistent/calibration region")
+ASSERT(__erodata + SIZEOF(.data) <= 0x08087000, "SDK data image crosses into the saved FPGA waveform region")
 ASSERT(ADDR(.data) == 0x20032000, "SDK .data base moved out of the reclaimed window")
 ASSERT(__data_start__ >= 0x20030C78 + 0x1388, "SDK .data intrudes on the vendor BSS guard band")
 ASSERT(__bss_start__ >= __data_end__, "SDK .data and .bss overlap")

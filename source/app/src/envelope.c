@@ -1,5 +1,5 @@
 #include "envelope.h"
-#include "container.h"
+#include "serial_payload.h"
 #include "serial.h"
 #include "zw_api.h"
 
@@ -36,7 +36,7 @@ static uint32_t env_crc32(const uint8_t *p, uint32_t n) {
     uint32_t crc = 0xFFFFFFFFu;
 
     while (n-- != 0u)
-        crc = container_crc32(crc, *p++);
+        crc = serial_payload_crc32(crc, *p++);
     return crc ^ 0xFFFFFFFFu;
 }
 
@@ -94,12 +94,12 @@ void envelope_prepare(void) {
     env_buf[ENV_HDR_MAGIC + 3u] = (uint8_t)'N';
     env_buf[ENV_HDR_MAGIC + 4u] = (uint8_t)'V';
 
-    container_put_le32(env_buf + ENV_HDR_VERSION, ENVELOPE_VERSION);
-    container_put_le32(env_buf + ENV_HDR_FLAGS, flags);
-    container_put_le32(env_buf + ENV_HDR_COLUMNS, ENVELOPE_COLUMNS);
-    container_put_le32(env_buf + ENV_HDR_STATE_LEN, ENVELOPE_STATE_LEN);
-    container_put_le32(env_buf + ENV_HDR_TICK_MS, tick_ms);
-    container_put_le32(env_buf + ENV_HDR_CRC32,
+    serial_payload_put_le32(env_buf + ENV_HDR_VERSION, ENVELOPE_VERSION);
+    serial_payload_put_le32(env_buf + ENV_HDR_FLAGS, flags);
+    serial_payload_put_le32(env_buf + ENV_HDR_COLUMNS, ENVELOPE_COLUMNS);
+    serial_payload_put_le32(env_buf + ENV_HDR_STATE_LEN, ENVELOPE_STATE_LEN);
+    serial_payload_put_le32(env_buf + ENV_HDR_TICK_MS, tick_ms);
+    serial_payload_put_le32(env_buf + ENV_HDR_CRC32,
                        env_crc32(env_buf + ENVELOPE_HEADER_LEN, payload_len));
 }
 

@@ -1,5 +1,5 @@
 #include "gen_wave.h"
-#include "frame.h"
+#include "serial_frame.h"
 #include "serial.h"
 #include "zw_api.h"
 

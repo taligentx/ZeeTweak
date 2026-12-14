@@ -10,7 +10,7 @@ from pathlib import Path
 MAGIC = 0xA0FFFF9F
 HEADER_SIZE = 0x40
 APP_PAYLOAD_VMA = 0x08010400
-APP_WINDOW_END = 0x08096000
+APP_WINDOW_END = 0x08087000
 SECBOOT_PAYLOAD_VMA = 0x08002400
 SECBOOT_PAYLOAD_SIZE = 31580
 SECBOOT_PAYLOAD_SHA256 = \
@@ -117,8 +117,8 @@ def check_fls(fls_path, secboot_payload, secboot_img, app_bin_path,
     end = vma + len(body1)
     if end > APP_WINDOW_END:
         raise VerifyError(
-            "app payload ends at 0x%08X, crossing the persistent/calibration "
-            "region at 0x%08X" % (end, APP_WINDOW_END))
+            "app payload ends at 0x%08X, crossing the saved FPGA "
+            "waveform region at 0x%08X" % (end, APP_WINDOW_END))
     if body1 != app_bin:
         raise VerifyError(".fls app payload differs from %s" % app_bin_path)
     if off1 + len(body1) != len(fls):

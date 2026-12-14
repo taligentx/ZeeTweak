@@ -1,5 +1,5 @@
 #include "scope_ctrl.h"
-#include "frame.h"
+#include "serial_frame.h"
 #include "gen_wave.h"
 #include "serial.h"
 #include "zw_api.h"

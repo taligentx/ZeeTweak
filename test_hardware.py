@@ -32,6 +32,7 @@ def _load_zeetweak():
         "matplotlib.patheffects",
         "matplotlib.colors",
         "matplotlib.offsetbox",
+        "matplotlib.path",
     )
     for name in optional_stubs:
         try:
@@ -48,6 +49,8 @@ def _load_zeetweak():
                 mod.to_rgb = lambda x: x
             elif name == "matplotlib.offsetbox":
                 mod.TextArea = mod.HPacker = mod.AnnotationBbox = object
+            elif name == "matplotlib.path":
+                mod.Path = object
             sys.modules[name] = mod
 
     repo_dir = os.path.dirname(os.path.abspath(__file__))

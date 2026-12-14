@@ -264,13 +264,6 @@ def friendly_names(funcs):
 
 
 def lrw_bracket(text, lit, pool_set):
-    """Return `lrw rX, [P_<lit>]` when the pool word has a label, else None.
-
-    The bracket form makes the pool slot explicit: gas does not allocate or
-    merge a literal, it just emits the displacement to the label. `lrw rX, 0x…`
-    would build its own pool and `lrw rX, <label>` would load the label's
-    address instead of the word stored there.
-    """
     if lit is None or lit not in pool_set:
         return None
     toks = text.split()
@@ -314,8 +307,10 @@ def region(value):
         return "text"
     if RODATA_START <= value < RODATA_END:
         return "rodata"
-    if RODATA_END <= value < 0x08096000:
+    if RODATA_END <= value < 0x08087000:
         return "free"
+    if 0x08087000 <= value < 0x08096000:
+        return "reserved"
     if 0x08096000 <= value < 0x08100000:
         return "persistent"
     if 0x08010000 <= value < PAYLOAD_START:
@@ -1303,8 +1298,7 @@ def order_blocks(blocks, mode, pinned_addrs=(), text_start=0x08010500):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--image",
-                    default="firmware/build/generated/image/image1.img")
+    ap.add_argument("--image", default="firmware/build/generated/image/image1.img")
     ap.add_argument("--inventory", default="gen/inventory.csv")
     ap.add_argument("--symbols", default="gen/named_data_symbols.csv")
     ap.add_argument("--objdump", default="csky-abiv2-elf-objdump")
@@ -1313,32 +1307,14 @@ def main():
     ap.add_argument("--raw-list", default="gen/config/raw_functions.txt")
     ap.add_argument("--raw-insns", default="gen/config/raw_instructions.txt")
     ap.add_argument("--text-data", default="gen/config/ghidra_text_data.txt")
-    ap.add_argument("--packed-rodata",
-                    default="gen/config/ghidra_rodata_packed.txt")
+    ap.add_argument("--packed-rodata", default="gen/config/ghidra_rodata_packed.txt")
     ap.add_argument("--map-meta", default="gen/config/ghidra_map_meta.json")
-    ap.add_argument("--convert-raw-branches", action="store_true",
-                    help="emit pinned branch slots as labeled mnemonics "
-                         "(required when function atoms are reordered)")
-    ap.add_argument("--block-order", default="stock",
-                    help="text block permutation: stock, reverse, rotate:N, seed:N")
-    ap.add_argument("--pin-addr", action="append", default=[], metavar="ADDR",
-                    help="keep the block containing ADDR at its stock address "
-                         "(repeatable; deferred text targets are pinned "
-                         "automatically)")
-    ap.add_argument("--redirect-call", action="append", default=[],
-                    metavar="ADDR=SYMBOL",
-                    help="replace the 4-byte bsr at ADDR with a call to SYMBOL "
-                         "(repeatable; used for the C startup hook)")
-    ap.add_argument("--publish-alias", action="append", default=[],
-                    metavar="ADDR=SYMBOL",
-                    help="publish SYMBOL as a label at ADDR inside the blob "
-                         "(repeatable; used to bind an SDK vector slot to vendor "
-                         "code, which an absolute .set cannot follow if .text "
-                         "moves)")
-    ap.add_argument("--sdk-owned-names", default="gen/config/drop_names.txt",
-                    help="names externalize.py deletes from symbols.s because the "
-                         "SDK defines them; their value is the SDK's, so they "
-                         "cannot be used as absolute anchors")
+    ap.add_argument("--convert-raw-branches", action="store_true")
+    ap.add_argument("--block-order", default="stock", help="text block permutation: stock, reverse, rotate:N, seed:N")
+    ap.add_argument("--pin-addr", action="append", default=[], metavar="ADDR", help="keep the block containing ADDR at its stock address")
+    ap.add_argument("--redirect-call", action="append", default=[], metavar="ADDR=SYMBOL", help="replace the 4-byte bsr at ADDR with a call to SYMBOL")
+    ap.add_argument("--publish-alias", action="append", default=[], metavar="ADDR=SYMBOL", help="publish SYMBOL as a label at ADDR inside the blob")
+    ap.add_argument("--sdk-owned-names", default="gen/config/drop_names.txt", help="names the externalization stage deletes from symbols.s")
     args = ap.parse_args()
 
     base = Path(__file__).resolve().parent.parent
