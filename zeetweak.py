@@ -48,6 +48,7 @@ import zlib
 import base64
 import hashlib
 import json
+import importlib.util
 
 VDIV_BASE_X1 = {13:10000000, 12:5000000, 11:2000000, 10:1000000, 9:500000, 8:200000, 7:100000, 6:50000, 5:20000, 4:10000, 3:5000, 2:2000, 1:1000}
 TIMEBASE_LABELS = {
@@ -3860,6 +3861,29 @@ def window_arg(value):
     return start, count
 
 
+CUSTOM_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "zeetweak-custom.py")
+
+
+def load_custom(path=CUSTOM_PATH):
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("zeetweak_custom", path)
+    custom = importlib.util.module_from_spec(spec)
+    sys.modules["zeetweak_custom"] = custom
+    spec.loader.exec_module(custom)
+    zt = sys.modules[__name__]
+    if hasattr(custom, "configure"):
+        custom.configure(zt)
+    for name, value in getattr(custom, "OVERRIDES", {}).items():
+        if not hasattr(zt, name):
+            raise SystemExit("%s: unknown override %r" % (path, name))
+        setattr(zt, name, value)
+    global SELECTED_MEASUREMENTS
+    SELECTED_MEASUREMENTS = {
+        label[0].lower(): idx for idx, label in MEASUREMENT_FLAGS.items()}
+    return custom
+
+
 def main():
     parser = argparse.ArgumentParser(description="Waveform/Screenshot Capture + Flashing for Zeeweii scopes")
     parser.add_argument("source", nargs="?", help="Serial port, saved waveform .bin file/directory, .fls firmware to flash")
@@ -3867,7 +3891,7 @@ def main():
     parser.add_argument("--baud", type=baud_arg, default=None, help="Serial port baud rate 115200-2M (default 1M)")
     parser.add_argument("--output", default=DEFAULT_OUTPUT, help="Output filename prefix or a directory")
     parser.add_argument("--sidecar", action="store_true", help="Write .txt/.csv data files")
-    parser.add_argument("--width", type=int, default=1650, help="Output image width in pixels (default 1650)")
+    parser.add_argument("--width", type=int, default=1650, help="Output image width in pixels (default %(default)s)")
     parser.add_argument("--title", type=str, default=None, help="Display custom title")
     parser.add_argument("--datetime", action="store_true", help="Append current datetime to title")
     parser.add_argument("--meas", type=str, default=None, help="Display custom measurements (original: --meas, custom: --meas=\"freq,amp\", etc)")
@@ -3882,6 +3906,8 @@ def main():
     parser.add_argument("--dso2512g_v1", action="store_true", help="DSO2512G v1.x firmware")
     parser.add_argument("--dso2512g_v2", action="store_true", help="DSO2512G v2.x firmware")
     parser.add_argument("--debug", action="store_true", help="Display debug output")
+    if CUSTOM is not None:
+        parser.set_defaults(**getattr(CUSTOM, "DEFAULTS", {}))
     args = parser.parse_args()
     args.output_dir = None
     if args.output != DEFAULT_OUTPUT and output_is_directory(args.output):
@@ -4226,6 +4252,8 @@ def main():
             except Exception: pass
         if 'ser' in locals() and ser and ser.is_open:
             ser.close()
+
+CUSTOM = load_custom()
 
 if __name__ == "__main__":
     main()

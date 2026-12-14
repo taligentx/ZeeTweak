@@ -1,5 +1,5 @@
 # ZeeTweak
-ZeeTweak is modified firmware and companion `zeetweak.py` tool for the [Zeeweii DSO3D12 oscilloscope](http://www.zeeweii.com/productinfo/dso3d12.html):
+ZeeTweak is modified firmware and companion `zeetweak.py` tool for the [Zeeweii DSO3D12 oscilloscope](http://www.zeeweii.com/productinfo/dso3d12.html) adding new features and fixes:
   * **Waveform capture and download over USB**
     * Live waveforms: capture full-sample waveforms directly from the FPGA to render new, high resolution screenshots (up to 60k samples) - live over USB or save up to 3 to the internal storage while working standalone.
     * Saved screenshots: transfer saved waveforms over USB to render new screenshots (both standard and FPGA type).
@@ -24,7 +24,7 @@ ZeeTweak is modified firmware and companion `zeetweak.py` tool for the [Zeeweii 
 ![Zeeweii_DSO3D12_mod_v3.1](https://github.com/user-attachments/assets/88fa9dd7-0761-489b-bc0e-031cb9fce3c7)
 
 **Waveform capture and screenshot render:**
-![ZeeTweak_FPGA_Screenshot_Capture](https://github.com/user-attachments/assets/cae962c3-fe1a-4e35-b327-cf24baae9b16)
+![ZeeTweak_FPGA_Screenshot_Capture](https://github.com/user-attachments/assets/b23bc3da-99ec-4155-b42e-93e0109b54b3)
 
 **Waveform capture vs saved screenshots:**
 
@@ -56,7 +56,12 @@ FPGA-captured waveforms contain all original signal data and are processed to re
   - Windows: With the [vendor CH340 driver](https://www.wch-ic.com/downloads/CH341SER_ZIP.html), you can also set: Device Manager > COM port properties > Port Settings > Advanced > Set "Disable ModemHandShake"
   - Linux: See [this Issue](#4) with a workaround for the CH340 driver.
 - Feel free to post an [Issue](https://github.com/taligentx/ZeeTweak/issues) or (especially) a [Pull Request](https://github.com/taligentx/ZeeTweak/pulls). Discussion and contributions are welcome!
-  - Also see the [EEVBlog forum thread](https://www.eevblog.com/forum/testgear/another-dsodmm-zeeweii-dso3d12-claimed-120mhz250msps/) for extensive discussion.
+
+## Additional Resources and Projects
+- [EEVBlog forum thread 'Another DSO+DMM - Zeeweii DSO3D12, claimed 120MHz/250MSps'](https://www.eevblog.com/forum/testgear/another-dsodmm-zeeweii-dso3d12-claimed-120mhz250msps/): main discussion thread for this scope, and origin of this firmware.
+- [zeebench](https://zeebench.oritio.com): Web host tool based on this firmware with live views + view and measure saved waveforms (currently requires a custom firmware)
+- [Zeeweii Pro Oscilloscope Studio](https://github.com/Kylesha-Yura/ProScope_Studio_UA): Windows host tool based on this firmware with live views + view and measure saved waveforms (currently requires a custom firmware)
+- [wm-tools](https://github.com/rssdev10/wm-tools) - Flashing utility and desktop app for screenshots by @rssdev10
 
 ## Find this useful?
 - You can chip in via GitHub Sponsors and Liberapay if this has improved the scope for you. Thank you!
@@ -67,20 +72,25 @@ FPGA-captured waveforms contain all original signal data and are processed to re
 - 5.1
   - `zeetweak.py`:
     - New: Auto-download saved FPGA waveforms when opened in scope screenshot viewer
+    - New: Customizable by creating `zeetweak-custom.py` and overriding functions, see `zeetweak-custom-sample.py`
     - Updated: Screenshot image style
+    - Fixed: Handling `--output` specified as a directory
   - Firmware:
     - New: Save FPGA waveforms to internal storage via long-press `Save` for later download (up to 3)
-    - New: View/delete saved FPGA waveforms in screenshot viewer: prioritized in list as F1, F2, F3
-    - New: Transfer saved FPGA waveforms over USB when opened in screenshot viewer
-    - New: Add/change measurement labels in saved screenshots
-    - New: Add/change cursors in saved screenshots, selectable ch1/ch2 data
-    - New: Re-save a saved screenshot with new cursors or measurements via long-press `Save`
-    - New: Delete confirmation message in screenshot viewer, requires double pressing `x1/x10`
-    - New: Cursor gridlines movement - single step with single arrow button press, acceleration with long-press
-    - New: Cursor data popup window dynamically sized for active cursors
-    - New: Cursor gridlines stay under cursor data window and channel measurement labels
+      - View/delete saved FPGA waveforms in screenshot viewer: prioritized in list as F1, F2, F3
+      - Transfer saved FPGA waveforms over USB when opened in screenshot viewer
+    - New: Saved screenshots features
+      - Add/change measurement labels
+      - Add/change cursors, selectable ch1/ch2 data
+      - Re-save a saved screenshot with new cursors or measurements via long-press `Save`
+      - Delete confirmation message, requires double pressing `x1/x10`
+    - New: Cursors features
+      - Cursor gridlines movement - single step with single arrow button press, acceleration with long-press
+      - Cursor data popup window dynamically sized for active cursors
+      - Cursor gridlines stay under cursor data window and channel measurement labels
   - Reverse engineering:
     - New: Added `mods` directory, source will build and apply automatically
+    - Updated: Source tree structure
 - 5.01
   - `zeetweak.py`:
     - Fixed: Windows serial port handling
@@ -288,7 +298,3 @@ Original -> New:
   - Convert raw data to image (must specify the size): `$ magick -depth 1 -size 67x198 gray:image_368172_ref.bin image_368172_ref.png`
   - Convert image to raw data: `$ magick image.png -depth 1 gray:image.bin`
   - Thanks to [@Dmitur](https://www.eevblog.com/forum/testgear/another-dsodmm-zeeweii-dso3d12-claimed-120mhz250msps/msg5789049/#msg5789049) for locating and documenting these resources, and for permitting their addition to this repo! See the post for additional info.
-
-## Additional Resources
-- Discussion thread: [EEVBlog forums](https://www.eevblog.com/forum/testgear/another-dsodmm-zeeweii-dso3d12-claimed-120mhz250msps/) Another DSO+DMM - Zeeweii DSO3D12, claimed 120MHz/250MSps (june 2023)
-- [wm-tools](https://github.com/rssdev10/wm-tools) - flashing utility and desktop app for screenshots by @rssdev10
