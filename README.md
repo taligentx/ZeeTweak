@@ -57,6 +57,9 @@ FPGA-captured waveforms contain all original signal data and are processed to re
   - Linux: See [this Issue](#4) with a workaround for the CH340 driver.
 - Feel free to post an [Issue](https://github.com/taligentx/ZeeTweak/issues) or (especially) a [Pull Request](https://github.com/taligentx/ZeeTweak/pulls). Discussion and contributions are welcome!
 
+## Warning
+The USB port shares ground with the scope probes and the signal generator pins. Take the same care probing as you would with a standard bench oscilloscope while you are connected via USB.
+
 ## Additional Resources and Projects
 - [EEVBlog forum thread 'Another DSO+DMM - Zeeweii DSO3D12, claimed 120MHz/250MSps'](https://www.eevblog.com/forum/testgear/another-dsodmm-zeeweii-dso3d12-claimed-120mhz250msps/): main discussion thread for this scope, and origin of this firmware.
 - [zeebench](https://zeebench.oritio.com): Web host tool based on this firmware with live views + view and measure saved waveforms (currently requires a custom firmware)

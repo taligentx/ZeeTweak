@@ -17,7 +17,7 @@ This is a buildable source for the stock firmware with hooks to add custom code.
     ```
 
 ## Build
-This generates a source from the stock firmware, merges SDK functions, compiles additional code from the `app` directory, removes superceded code, and produces a new `ZeeTweak` .fls file in `firmware` to flash to the scope using `zeetweak.py` or other tools.
+This generates a source from the stock firmware, merges SDK functions, compiles additional code from the `app` directory, removes superseded code, and produces a new `ZeeTweak` .fls file in `firmware` to flash to the scope using `zeetweak.py` or other tools.
 
 1. Copy the stock firmware `dso3d12_v3.0.7_III.fls` to the `firmware` directory.
 2. Add the toolchain to `PATH`:
