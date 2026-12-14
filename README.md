@@ -1,5 +1,5 @@
 # ZeeTweak
-ZeeTweak is modified firmware and companion `zeetweak.py` tool for the [Zeeweii DSO3D12 oscilloscope](http://www.zeeweii.com/productinfo/dso3d12.html) adding new features and fixes:
+ZeeTweak is modified firmware and companion `zeetweak.py` tool for the [Zeeweii DSO3D12 oscilloscope](http://www.zeeweii.com/productinfo/dso3d12.html), adding new features and fixes:
   * **Waveform capture and download over USB**
     * Live waveforms: capture full-sample waveforms directly from the FPGA to render new, high resolution screenshots (up to 60k samples) - live over USB or save up to 3 to the internal storage while working standalone.
     * Saved screenshots: transfer saved waveforms over USB to render new screenshots (both standard and FPGA type).
