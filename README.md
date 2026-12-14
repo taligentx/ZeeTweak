@@ -58,7 +58,9 @@ FPGA-captured waveforms contain all original signal data and are processed to re
 - Feel free to post an [Issue](https://github.com/taligentx/ZeeTweak/issues) or (especially) a [Pull Request](https://github.com/taligentx/ZeeTweak/pulls). Discussion and contributions are welcome!
 
 ## Warning
-The USB port shares ground with the scope probes and the signal generator pins. Take the same care probing as you would with a standard bench oscilloscope while you are connected via USB.
+The USB port shares ground with the scope probes and the signal generator pins. Take the same care probing as you would with a standard bench oscilloscope while you are connected via USB (probing mains-powered devices only with an isolation transformer, etc).
+
+Note that the DMM is isolated from the rest of the scope so it can be used freely while connected via USB.
 
 ## Additional Resources and Projects
 - [EEVBlog forum thread 'Another DSO+DMM - Zeeweii DSO3D12, claimed 120MHz/250MSps'](https://www.eevblog.com/forum/testgear/another-dsodmm-zeeweii-dso3d12-claimed-120mhz250msps/): main discussion thread for this scope, and origin of this firmware.
